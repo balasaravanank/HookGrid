@@ -1,0 +1,36 @@
+services:
+  db:
+    image: postgres:18
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_PASSWORD: dev
+      POSTGRES_DB: webhooks
+    
+    ports: ["5432:5432"]
+    volumes: ["pgdata:/var/lib/postgresql"]
+
+  api:
+    build: .
+    command: npx tsx src/server.ts
+    environment:
+      DATABASE_URL: postgres://app:dev@db:5432/webhooks
+    ports: ["8080:8080"]
+    depends_on: [db]
+    
+  worker:
+    build: .
+    command: npx tsx src/worker.ts
+    environment:
+      DATABASE_URL: postgres://app:dev@db:5432/webhooks
+    depends_on: [db]
+  
+  receiver:
+    build: .
+    command: npx tsx src/receiver.ts
+    ports: ["9000:9000"]
+    depends_on: [db]
+
+volumes:
+  pgdata:
+
+   
