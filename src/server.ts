@@ -4,45 +4,101 @@ import pg from 'pg';
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const app = Fastify();
 
-app.addHook('onRequest', async (req, reply) => {
-  if (req.headers.authorization !== 'Bearer dev_key')
-    reply.code(401).send({ error: 'unauthorized' });
+app.get('/health',async(_req,reply) => {
+  try{
+    await pool.query('select 1');
+    return { ok: true,db: true};
+  }catch{
+    return reply.code(503).send({ok:false,db:false});
+  }
 });
 
-app.post('/v1/events', async (req, reply) => {
-  const { type, data } = req.body as any;
-  const idemKey = req.headers['idempotency-key'] as string;
+// register a webhook endpoint
+app.post('/endpoints', async (req, reply) => {
+  const { url, secret } = req.body as any;
+  if (!url || !secret) return reply.code(400).send({ error: 'url and secret required' });
+  const { rows } = await pool.query(
+    `insert into endpoints (url, secret) values ($1, $2) returning id, url, active`,
+    [url, secret]
+  );
+  return reply.code(201).send(rows[0]);
+});
+
+app.get('/endpoints', async () => {
+  // never return secret
+  const { rows } = await pool.query(
+    `select id, url, active, created_at from endpoints order by created_at`
+  );
+  return rows;
+});
+
+// accept an event and schedule deliveries — the outbox
+app.post('/events', async (req, reply) => {
+  const idemKey = req.headers['idempotency-key'] as string | undefined;
+  if (!idemKey) return reply.code(400).send({ error: 'missing_idempotency_key' });
+
+  const body = req.body as any;
+  if (!body?.type || typeof body.type !== 'string')
+    return reply.code(400).send({ error: 'missing_type' });
+  if (!body?.data || typeof body.data !== 'object' || Array.isArray(body.data))
+    return reply.code(400).send({ error: 'invalid_data' });
 
   const client = await pool.connect();
   try {
     await client.query('begin');
-    const ev = await client.query(
-      `insert into events (type, payload, idempotency_key)
-       values ($1, $2, $3)
-       on conflict (idempotency_key) do nothing
-       returning id`,
-      [type, data, idemKey]);
 
-    if (ev.rowCount === 0) {
+    let eventId: string;
+    let deliveries: number;
+
+    try {
+      const ev = await client.query(
+        `insert into events (idempotency_key, type, payload) values ($1, $2, $3) returning id`,
+        [idemKey, body.type, body.data]
+      );
+      eventId = ev.rows[0].id;
+
+      // fan out to every active endpoint in the same transaction
+      const del = await client.query(
+        `insert into deliveries (event_id, endpoint_id)
+         select $1, id from endpoints where active`,
+        [eventId]
+      );
+      deliveries = del.rowCount ?? 0;
+      await client.query('commit');
+
+    } catch (err: any) {
       await client.query('rollback');
+      if (err.code !== '23505') throw err; // only swallow unique violations
+
+      // idempotent replay: return the original event's data
       const existing = await pool.query(
-        'select id from events where idempotency_key = $1', [idemKey]);
-      return reply.code(202).send({ id: existing.rows[0].id });
+        `select id from events where idempotency_key = $1`, [idemKey]
+      );
+      eventId = existing.rows[0].id;
+      const count = await pool.query(
+        `select count(*) from deliveries where event_id = $1`, [eventId]
+      );
+      deliveries = parseInt(count.rows[0].count);
     }
 
-    await client.query(
-      `insert into deliveries (event_id, endpoint_id)
-       select $1, id from endpoints where active`,
-      [ev.rows[0].id]);
-
-    await client.query('commit');
-    return reply.code(202).send({ id: ev.rows[0].id });
-  } catch (err) {
-    await client.query('rollback');
-    throw err;
+    return reply.code(202).send({ event_id: eventId, deliveries });
   } finally {
     client.release();
   }
 });
 
-app.listen({ port: 8080, host: '0.0.0.0' });
+app.get('/dead-letters', async () => {
+  const { rows } = await pool.query(`
+    select d.id as delivery_id, d.event_id, e.type as event_type,
+           ep.url as endpoint_url, d.attempts, d.last_error, d.updated_at
+    from deliveries d
+    join events e on e.id = d.event_id
+    join endpoints ep on ep.id = d.endpoint_id
+    where d.status = 'dead'
+    order by d.updated_at desc
+    limit 100
+  `);
+  return rows;
+});
+
+app.listen({ port: 8080, host: '::' });

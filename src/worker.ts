@@ -1,67 +1,147 @@
 import pg from 'pg';
+import { createHmac } from 'crypto';
+
+function sign(deliveryId: string, timestamp: number, rawBody: string, secret: string): string {
+  const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
+  const content = `${deliveryId}.${timestamp}.${rawBody}`;
+  return 'v1,' + createHmac('sha256', key).update(content).digest('base64');
+}
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+
+async function claim() {
+  // short transaction: lock rows, update status, commit, release
+  const client = await pool.connect();
+  try {
+    await client.query('begin');
+    const { rows } = await client.query(`
+      with claimed as (
+        select id from deliveries
+        where status = 'pending'
+          and next_attempt_at <= now()
+          and (locked_until is null or locked_until < now())
+        order by next_attempt_at
+        limit 10
+        for update skip locked
+      )
+      update deliveries d
+        set status = 'in_flight',
+            locked_until = now() + interval '60 seconds',
+            attempts = attempts + 1,
+            updated_at = now()
+      from claimed c
+      where d.id = c.id
+      returning d.*
+    `);
+    await client.query('commit');
+    return rows;
+  } catch (err) {
+    await client.query('rollback');
+    throw err;
+  } finally {
+    client.release(); // released before any HTTP call
+  }
+}
+
+async function sendDelivery(delivery: any) {
+  // fetch event + endpoint data (including secret for signing)
+  const { rows } = await pool.query(
+    `select e.type, e.payload, ep.url, ep.secret
+     from events e join endpoints ep on ep.id = $2
+     where e.id = $1`,
+    [delivery.event_id, delivery.endpoint_id]
+  );
+  if (!rows.length) return;
+
+  const { type, payload, url, secret } = rows[0];
+  // serialize once — sign this exact string, send this exact string
+  const rawBody = JSON.stringify({ event_id: delivery.event_id, type, data: payload });
+  const timestamp = Math.floor(Date.now() / 1000);
+  const signature = sign(delivery.id, timestamp, rawBody, secret);
+
+  const start = Date.now();
+  let statusCode: number | null = null;
+  let error: string | null = null;
+
+  // HTTP call outside any transaction
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        'webhook-id': delivery.id,
+        'webhook-timestamp': String(timestamp),
+        'webhook-signature': signature,
+      },
+      body: rawBody,
+      signal: AbortSignal.timeout(10_000),
+    });
+    statusCode = res.status;
+  } catch (err: any) {
+    error = err.message;
+  }
+
+  const durationMs = Date.now() - start;
+  const success = statusCode !== null && statusCode >= 200 && statusCode < 300;
+
+  // second short transaction: record attempt + update status
+  const client = await pool.connect();
+  try {
+    await client.query('begin');
+    await client.query(
+      `insert into delivery_attempts (delivery_id, attempt_no, status_code, error, duration_ms)
+       values ($1, $2, $3, $4, $5)`,
+      [delivery.id, delivery.attempts, statusCode, error, durationMs]
+    );
+    if (success) {
+      await client.query(
+        `update deliveries set status='delivered', delivered_at=now(),
+         locked_until=null, updated_at=now() where id=$1`,
+        [delivery.id]
+      );
+    } else {
+      const permanent4xx = statusCode && statusCode >= 400 && statusCode < 500
+                           && statusCode !== 408 && statusCode !== 429;
+      const dead = delivery.attempts >= 8 || permanent4xx;
+
+      if (dead) {
+        const lastError = permanent4xx ? 'http_4xx' : (error ?? 'max_attempts_exceeded');
+        console.log(`dead: delivery=${delivery.id} attempts=${delivery.attempts} error=${lastError}`);
+        await client.query(
+          `update deliveries set status='dead', locked_until=null,
+           last_error=$2, updated_at=now() where id=$1`,
+          [delivery.id, lastError]
+        );
+      } else {
+        // full jitter: random delay up to 2^attempts seconds, capped at 300s
+        const maxDelay = Math.min(300, Math.pow(2, delivery.attempts));
+        const nextAttempt = new Date(Date.now() + Math.random() * maxDelay * 1000);
+        await client.query(
+          `update deliveries set status='pending', locked_until=null,
+           last_error=$2, next_attempt_at=$3, updated_at=now() where id=$1`,
+          [delivery.id, error ?? `http_${statusCode}`, nextAttempt]
+        );
+      }
+    }
+    await client.query('commit');
+  } catch (err) {
+    await client.query('rollback');
+    throw err;
+  } finally {
+    client.release();
+  }
+}
 
 async function run() {
   while (true) {
-    const claimed = await pool.query(
-      `update deliveries d
-        set locked_until = now() + interval '60 seconds',
-            attempt_count = attempt_count + 1
-        from endpoints e
-        where e.id = d.endpoint_id
-        and d.id = (
-            select d2.id from deliveries d2
-            where d2.status = 'pending'
-                and d2.next_attempt_at <= now()
-            order by d2.next_attempt_at
-            for update skip locked
-            limit 1)
-        returning d.*, e.url`);
+    const batch = await claim();
+    if (batch.length === 0) { await sleep(250); continue; }
 
-    if (claimed.rowCount === 0) {
-      await sleep(1000);
-      continue;
-    }
-
-    const job = claimed.rows[0];
-    console.log('claimed delivery', job.id);
-
-    const start = Date.now();
-    let statusCode: number | null = null;
-    let error: string | null = null;
-
-    try {
-      const res = await fetch(job.url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ id: job.event_id }),
-        signal: AbortSignal.timeout(10_000),
-      });
-      statusCode = res.status;
-    } catch (err: any) {
-      error = err.message;
-    }
-
-    const duration = Date.now() - start;
-    const success = statusCode && statusCode < 300;
-
-    await pool.query(
-      `insert into attempts (delivery_id, attempt_no, status_code, duration_ms, error, status)
-       values ($1, $2, $3, $4, $5, $6)`,
-      [job.id, job.attempt_count, statusCode, duration, error, success ? 'success' : 'failed']);
-
-    await pool.query(
-      `update deliveries set
-         status = $1,
-         next_attempt_at = case when $2::boolean then next_attempt_at
-           else now() + (interval '10 seconds' * attempt_count) end
-       where id = $3`,
-      [success ? 'delivered' : 'pending', success, job.id]);
-
-    console.log('delivery', job.id, success ? 'delivered' : 'failed', statusCode ?? error);
+    const results = await Promise.allSettled(batch.map(d => sendDelivery(d)));
+    const delivered = results.filter(r => r.status === 'fulfilled').length;
+    const failed = results.filter(r => r.status === 'rejected').length;
+    console.log(`claimed=${batch.length} delivered=${delivered} failed=${failed}`);
   }
 }
 

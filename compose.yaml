@@ -1,36 +1,51 @@
 services:
   db:
-    image: postgres:18
+    image: postgres:16-alpine
     environment:
-      POSTGRES_USER: app
-      POSTGRES_PASSWORD: dev
-      POSTGRES_DB: webhooks
-    
-    ports: ["5432:5432"]
-    volumes: ["pgdata:/var/lib/postgresql"]
+      POSTGRES_DB: hookgrid
+      POSTGRES_USER: hookgrid
+      POSTGRES_PASSWORD: hookgrid
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U hookgrid -d hookgrid"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
 
   api:
     build: .
     command: npx tsx src/server.ts
     environment:
-      DATABASE_URL: postgres://app:dev@db:5432/webhooks
-    ports: ["8080:8080"]
-    depends_on: [db]
-    
+      DATABASE_URL: postgres://hookgrid:hookgrid@db:5432/hookgrid
+    ports:
+      - "8080:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
   worker:
     build: .
     command: npx tsx src/worker.ts
     environment:
-      DATABASE_URL: postgres://app:dev@db:5432/webhooks
-    depends_on: [db]
-  
+      DATABASE_URL: postgres://hookgrid:hookgrid@db:5432/hookgrid
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
+
   receiver:
     build: .
     command: npx tsx src/receiver.ts
-    ports: ["9000:9000"]
-    depends_on: [db]
+    environment:
+      RECEIVER_SECRET: whsec_local
+    ports:
+      - "9090:9090"
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: unless-stopped
 
 volumes:
   pgdata:
-
-   
