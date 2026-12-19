@@ -13,6 +13,16 @@ services:
       timeout: 5s
       retries: 5
 
+  migrate:
+    build: .
+    command: sh -c "for f in /app/migrations/*.sql; do psql $$DATABASE_URL -f $$f; done"
+    environment:
+      DATABASE_URL: postgres://hookgrid:hookgrid@db:5432/hookgrid
+    depends_on:
+      db:
+        condition: service_healthy
+    restart: "no"
+
   api:
     build: .
     command: npx tsx src/server.ts
@@ -23,6 +33,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   worker:
@@ -33,6 +45,8 @@ services:
     depends_on:
       db:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
     restart: unless-stopped
 
   receiver:
