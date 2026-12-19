@@ -1,6 +1,7 @@
 import Fastify from 'fastify';
 import pg from 'pg';
 import { requireAdmin, requireKey } from './auth.js';
+import { assertPublicUrl } from './url-guard.js';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const app = Fastify();
@@ -18,6 +19,7 @@ app.get('/health',async(_req,reply) => {
 app.post('/endpoints', { preHandler: requireAdmin }, async (req, reply) => {
   const { url, secret } = req.body as any;
   if (!url || !secret) return reply.code(400).send({ error: 'url and secret required' });
+  try { await assertPublicUrl(url); } catch { return reply.code(400).send({ error: 'endpoint_url_not_allowed' }); }
   const { rows } = await pool.query(
     `insert into endpoints (url, secret) values ($1, $2) returning id, url, active`,
     [url, secret]

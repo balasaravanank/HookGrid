@@ -5,11 +5,16 @@ services:
     environment:
       API_KEY: ${API_KEY}
       DEMO_KEY: ${DEMO_KEY}
+      INTERNAL_ENDPOINT: http://receiver:9090/sink
 
   receiver:
     ports: !reset []
     environment:
       RECEIVER_SECRET: ${RECEIVER_SECRET}
+
+  worker:
+    environment:
+      INTERNAL_ENDPOINT: http://receiver:9090/sink
 
   db:
     restart: unless-stopped

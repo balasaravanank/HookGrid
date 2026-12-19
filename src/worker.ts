@@ -1,5 +1,6 @@
 import pg from 'pg';
 import { createHmac } from 'crypto';
+import { assertPublicUrl } from './url-guard.js';
 
 function sign(deliveryId: string, timestamp: number, rawBody: string, secret: string): string {
   const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
@@ -75,6 +76,7 @@ async function sendDelivery(delivery: any) {
 
   // HTTP call outside any transaction
   try {
+    await assertPublicUrl(url); // re-check: DNS rebinding can change resolution after registration
     const res = await fetch(url, {
       method: 'POST',
       headers: {
