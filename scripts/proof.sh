@@ -48,7 +48,7 @@ for i in $(seq 1 5); do
     -d '{"type":"proof","data":{}}')
   [[ "$CODE" == "202" ]] || echo "  WARNING: event outage-$i got HTTP $CODE"
 done
-sleep 10
+sleep 5
 
 AFTER=$(q "select count(*) from events")
 ADDED=$((AFTER - BEFORE))
@@ -104,6 +104,34 @@ else
   FOUND=$(echo "$LETTERS" | grep -c "${POISON_ID}" || true)
   echo "found_in_dead_letters=${FOUND}"
   [[ ${FOUND:-0} -gt 0 ]] && pass "visibility" || fail "visibility"
+fi
+
+echo "=== Check 5: reclamation ==="
+# ensure receiver is up and not in fail mode (check 3 may have left it in fail state)
+docker compose start receiver >/dev/null 2>&1 || true
+sleep 2
+curl -sf -XPOST "$RECEIVER/_control" -H 'content-type: application/json' \
+  -d '{"fail":false}' >/dev/null || true
+
+CODE=$(curl -s -o /dev/null -w "%{http_code}" -XPOST "$API/events" \
+  -H "Idempotency-Key: proof-reclaim-${RUN}" \
+  -H 'content-type: application/json' \
+  -d '{"type":"proof_reclaim","data":{}}')
+[[ "$CODE" == "202" ]] || { echo "  ERROR: reclaim event post got HTTP $CODE"; fail "reclamation"; }
+
+RECLAIM_ID=$(q "select d.id from deliveries d join events e on e.id=d.event_id where e.idempotency_key='proof-reclaim-${RUN}' limit 1")
+if [[ -z "${RECLAIM_ID}" ]]; then
+  fail "reclamation (no delivery row found)"
+else
+  q "update deliveries set status='in_flight', locked_until=now()-interval '1 minute', updated_at=now() where id='${RECLAIM_ID}'" >/dev/null
+  RECLAIMED=false
+  for i in $(seq 1 18); do
+    sleep 5
+    STATUS=$(q "select status from deliveries where id='${RECLAIM_ID}'")
+    echo "  poll $i: status=${STATUS:-?}"
+    [[ "${STATUS}" == "delivered" ]] && { RECLAIMED=true; break; }
+  done
+  [[ $RECLAIMED == true ]] && pass "reclamation" || fail "reclamation"
 fi
 
 echo ""

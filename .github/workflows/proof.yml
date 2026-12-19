@@ -1,0 +1,23 @@
+name: proof
+
+on: [push, pull_request]
+
+jobs:
+  proof:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start services
+        run: docker compose up -d --build
+
+      - name: Wait for API health
+        run: |
+          deadline=$((SECONDS + 90))
+          until curl -sf http://localhost:8080/health >/dev/null; do
+            [ $SECONDS -ge $deadline ] && echo "API did not become healthy in 90s" && exit 1
+            sleep 2
+          done
+
+      - name: Run proof
+        run: bash scripts/proof.sh

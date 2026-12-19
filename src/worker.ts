@@ -18,9 +18,10 @@ async function claim() {
     const { rows } = await client.query(`
       with claimed as (
         select id from deliveries
-        where status = 'pending'
-          and next_attempt_at <= now()
-          and (locked_until is null or locked_until < now())
+        where (
+          (status = 'pending' and next_attempt_at <= now() and (locked_until is null or locked_until < now()))
+          or (status = 'in_flight' and locked_until < now())
+        )
         order by next_attempt_at
         limit 10
         for update skip locked
@@ -52,7 +53,15 @@ async function sendDelivery(delivery: any) {
      where e.id = $1`,
     [delivery.event_id, delivery.endpoint_id]
   );
-  if (!rows.length) return;
+  if (!rows.length) {
+    await pool.query(
+      `update deliveries set status='dead', locked_until=null,
+       last_error='event_or_endpoint_missing', updated_at=now()
+       where id=$1 and status='in_flight'`,
+      [delivery.id]
+    );
+    return;
+  }
 
   const { type, payload, url, secret } = rows[0];
   // serialize once — sign this exact string, send this exact string
