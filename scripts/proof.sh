@@ -4,24 +4,43 @@ set -uo pipefail
 # In WSL2, localhost doesn't reach Docker Desktop ports; use Windows host IP
 if grep -qi microsoft /proc/version 2>/dev/null; then
   _HOST=$(ip route | grep default | awk '{print $3}')
-  API="http://${_HOST}:8080"
-  RECEIVER="http://${_HOST}:9090"
+  API=${API:-"http://${_HOST}:8080"}
+  RECEIVER=${RECEIVER:-"http://${_HOST}:9090"}
 else
-  API=http://localhost:8080
-  RECEIVER=http://localhost:9090
+  API=${API:-http://localhost:8080}
+  RECEIVER=${RECEIVER:-http://localhost:9090}
 fi
-echo "API=$API  RECEIVER=$RECEIVER"
+API_KEY=${API_KEY:-}
+ENDPOINT_SECRET=${ENDPOINT_SECRET:-whsec_local}
+COMPOSE_ARGS=${COMPOSE_ARGS:-}
+
+echo "API=$API  RECEIVER=${RECEIVER:-(internal)}"
 RUN=$(date +%s)
 FAILS=0
 
+# auth header array — empty when API_KEY unset (CI), populated in prod
+AUTH_ARGS=()
+[[ -n "$API_KEY" ]] && AUTH_ARGS=(-H "authorization: Bearer $API_KEY")
+
 # strip ANSI escape codes docker exec sometimes emits
 q() {
-  docker compose exec -T db psql -U hookgrid -d hookgrid -tAc "$1" \
+  docker compose $COMPOSE_ARGS exec -T db psql -U hookgrid -d hookgrid -tAc "$1" \
     | sed 's/\x1b\[[0-9;]*[a-zA-Z]//g' | tr -d ' \r'
 }
 
 pass() { echo "PASS $1"; }
 fail() { echo "FAIL $1"; FAILS=$((FAILS+1)); }
+
+# drive /_control via curl when RECEIVER is published, via docker exec when it is not
+control() {
+  local body="$1"
+  if [[ -n "$RECEIVER" ]]; then
+    curl -sf -XPOST "$RECEIVER/_control" -H 'content-type: application/json' -d "$body" >/dev/null
+  else
+    docker compose $COMPOSE_ARGS exec -T receiver node -e \
+      "fetch('http://127.0.0.1:9090/_control',{method:'POST',headers:{'content-type':'application/json'},body:'$body'}).then(r=>r.text()).then(console.log)" >/dev/null
+  fi
+}
 
 # fail fast if API is not up
 if ! curl -sf "$API/health" >/dev/null; then
@@ -32,17 +51,18 @@ fi
 # ensure receiver endpoint exists
 EP=$(q "select count(*) from endpoints where url='http://receiver:9090/sink' and active=true")
 if [[ "${EP:-0}" -eq 0 ]]; then
-  curl -sf -XPOST "$API/endpoints" -H 'content-type: application/json' \
-    -d '{"url":"http://receiver:9090/sink","secret":"whsec_local"}' >/dev/null
+  curl -sf -XPOST "$API/endpoints" "${AUTH_ARGS[@]}" -H 'content-type: application/json' \
+    -d "{\"url\":\"http://receiver:9090/sink\",\"secret\":\"$ENDPOINT_SECRET\"}" >/dev/null
 fi
 
 echo "=== Check 1: outage ==="
 BEFORE=$(q "select count(*) from events")
-docker compose stop receiver >/dev/null 2>&1
+docker compose $COMPOSE_ARGS stop receiver >/dev/null 2>&1
 sleep 2
 
 for i in $(seq 1 5); do
   CODE=$(curl -s -o /dev/null -w "%{http_code}" -XPOST "$API/events" \
+    "${AUTH_ARGS[@]}" \
     -H "Idempotency-Key: proof-outage-${i}-${RUN}" \
     -H 'content-type: application/json' \
     -d '{"type":"proof","data":{}}')
@@ -58,7 +78,7 @@ echo "events added=${ADDED} delivered=${DELIVERED:-0} rows=[${ROW}]"
 [[ ${ADDED} -eq 5 && ${DELIVERED:-0} -eq 0 ]] && pass "outage" || fail "outage"
 
 echo "=== Check 2: recovery ==="
-docker compose start receiver >/dev/null 2>&1
+docker compose $COMPOSE_ARGS start receiver >/dev/null 2>&1
 OK=false
 for i in $(seq 1 18); do
   sleep 5
@@ -72,9 +92,9 @@ echo "total=${TOTAL} delivered=${DONE} recovered=${OK}"
 [[ $OK == true && ${TOTAL:-0} -eq ${DONE:-0} ]] && pass "recovery" || fail "recovery"
 
 echo "=== Check 3: poison ==="
-curl -sf -XPOST "$RECEIVER/_control" -H 'content-type: application/json' \
-  -d '{"fail":true,"status":500}' >/dev/null
+control '{"fail":true,"status":500}'
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -XPOST "$API/events" \
+  "${AUTH_ARGS[@]}" \
   -H "Idempotency-Key: proof-poison-${RUN}" \
   -H 'content-type: application/json' \
   -d '{"type":"proof_poison","data":{}}')
@@ -90,12 +110,11 @@ for i in $(seq 1 60); do
 done
 ROW3=$(q "select status||' attempts='||attempts from deliveries d join events e on e.id=d.event_id where e.idempotency_key='proof-poison-${RUN}' limit 1")
 echo "final: ${ROW3}"
-curl -sf -XPOST "$RECEIVER/_control" -H 'content-type: application/json' \
-  -d '{"fail":false}' >/dev/null
+control '{"fail":false}'
 [[ $DEAD == true ]] && pass "poison" || fail "poison"
 
 echo "=== Check 4: visibility ==="
-LETTERS=$(curl -sf "$API/dead-letters")
+LETTERS=$(curl -sf "${AUTH_ARGS[@]}" "$API/dead-letters")
 POISON_ID=$(q "select d.id from deliveries d join events e on e.id=d.event_id where e.idempotency_key='proof-poison-${RUN}' limit 1")
 echo "poison_id=${POISON_ID}"
 if [[ -z "${POISON_ID}" ]]; then
@@ -108,12 +127,12 @@ fi
 
 echo "=== Check 5: reclamation ==="
 # ensure receiver is up and not in fail mode (check 3 may have left it in fail state)
-docker compose start receiver >/dev/null 2>&1 || true
+docker compose $COMPOSE_ARGS start receiver >/dev/null 2>&1 || true
 sleep 2
-curl -sf -XPOST "$RECEIVER/_control" -H 'content-type: application/json' \
-  -d '{"fail":false}' >/dev/null || true
+control '{"fail":false}' || true
 
 CODE=$(curl -s -o /dev/null -w "%{http_code}" -XPOST "$API/events" \
+  "${AUTH_ARGS[@]}" \
   -H "Idempotency-Key: proof-reclaim-${RUN}" \
   -H 'content-type: application/json' \
   -d '{"type":"proof_reclaim","data":{}}')
