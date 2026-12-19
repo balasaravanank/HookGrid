@@ -1,0 +1,12 @@
+services:
+  api:
+    ports: !override
+      - "127.0.0.1:8787:8080"
+
+  receiver:
+    ports: !reset []
+    environment:
+      RECEIVER_SECRET: ${RECEIVER_SECRET}
+
+  db:
+    restart: unless-stopped
