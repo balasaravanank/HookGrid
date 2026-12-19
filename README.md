@@ -115,6 +115,68 @@ npx tsx scripts/loadtest.ts 50
 
 Fires N events with `Promise.all`, polls `GET /metrics` until all are delivered, then prints elapsed time and throughput. Change 50 to any N.
 
+## Load test
+
+**Machine:** Windows 11, WSL2, Docker Desktop — single laptop against a local receiver, not a benchmark.  
+**Date:** 2026-12-19  
+**N:** 1000 events, 2 active endpoints (2000 deliveries total)
+
+```
+sent in 2767ms   throughput 959.7 ev/s (client POST rate)
+```
+
+Per-attempt latency (HTTP POST to receiver):
+
+```sql
+select count(*) as attempts,
+  percentile_cont(0.5) within group (order by duration_ms) as p50_ms,
+  percentile_cont(0.95) within group (order by duration_ms) as p95_ms,
+  max(duration_ms) as max_ms
+from delivery_attempts a
+join deliveries d on d.id = a.delivery_id
+join events e on e.id = d.event_id
+where e.type = 'loadtest';
+```
+
+| attempts | p50_ms | p95_ms | max_ms |
+|----------|--------|--------|--------|
+| 2000 | 3 | 16 | 111 |
+
+End-to-end latency (event ingested → delivery confirmed):
+
+```sql
+select count(*) as delivered,
+  round(percentile_cont(0.5) within group (
+    order by extract(epoch from (d.delivered_at - e.created_at)) * 1000
+  )) as p50_ms,
+  round(percentile_cont(0.95) within group (
+    order by extract(epoch from (d.delivered_at - e.created_at)) * 1000
+  )) as p95_ms
+from deliveries d
+join events e on e.id = d.event_id
+where e.type = 'loadtest' and d.status = 'delivered';
+```
+
+| delivered | p50_ms | p95_ms |
+|-----------|--------|--------|
+| 2000 | 1338 | 2054 |
+
+Send window:
+
+```sql
+select count(*) as events,
+  round(extract(epoch from (max(created_at) - min(created_at)))::numeric, 2) as send_window_s,
+  round(count(*) / nullif(extract(epoch from (max(created_at) - min(created_at))), 0)) as events_per_s
+from events
+where type = 'loadtest';
+```
+
+| events | send_window_s | events_per_s |
+|--------|---------------|--------------|
+| 1000 | 2.15 | 464 |
+
+The per-attempt p50 of 3 ms is the HTTP round-trip to the local receiver. The end-to-end p50 of 1338 ms includes the worker poll interval (250 ms sleep when the queue is empty) and the time rows spend waiting to be claimed — that is the number a customer would feel, not the HTTP time alone.
+
 ## Limitations
 
 - **No auth** — every route is open; single-tenant by deployment, not by design
