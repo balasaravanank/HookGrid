@@ -1,5 +1,6 @@
 import Fastify from 'fastify';
 import pg from 'pg';
+import { requireAdmin, requireKey } from './auth.js';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const app = Fastify();
@@ -14,7 +15,7 @@ app.get('/health',async(_req,reply) => {
 });
 
 // register a webhook endpoint
-app.post('/endpoints', async (req, reply) => {
+app.post('/endpoints', { preHandler: requireAdmin }, async (req, reply) => {
   const { url, secret } = req.body as any;
   if (!url || !secret) return reply.code(400).send({ error: 'url and secret required' });
   const { rows } = await pool.query(
@@ -24,7 +25,7 @@ app.post('/endpoints', async (req, reply) => {
   return reply.code(201).send(rows[0]);
 });
 
-app.get('/endpoints', async () => {
+app.get('/endpoints', { preHandler: requireAdmin }, async () => {
   // never return secret
   const { rows } = await pool.query(
     `select id, url, active, created_at from endpoints order by created_at`
@@ -33,7 +34,7 @@ app.get('/endpoints', async () => {
 });
 
 // accept an event and schedule deliveries — the outbox
-app.post('/events', async (req, reply) => {
+app.post('/events', { preHandler: requireKey }, async (req, reply) => {
   const idemKey = req.headers['idempotency-key'] as string | undefined;
   if (!idemKey) return reply.code(400).send({ error: 'missing_idempotency_key' });
 
@@ -87,7 +88,7 @@ app.post('/events', async (req, reply) => {
   }
 });
 
-app.get('/dead-letters', async () => {
+app.get('/dead-letters', { preHandler: requireAdmin }, async () => {
   const { rows } = await pool.query(`
     select d.id as delivery_id, d.event_id, e.type as event_type,
            ep.url as endpoint_url, d.attempts, d.last_error, d.updated_at
