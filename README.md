@@ -1,6 +1,10 @@
 # HookGrid
 
+[![proof](https://github.com/balasaravanank/HookGrid/actions/workflows/proof.yml/badge.svg)](https://github.com/balasaravanank/HookGrid/actions/workflows/proof.yml)
+
 Webhook delivery service. POST an event → fan out to all registered endpoints → retry with backoff → sign every delivery with HMAC-SHA256.
+
+`scripts/proof.sh` runs on every push and pull request via `.github/workflows/proof.yml`.
 
 ## Stack
 
@@ -13,15 +17,10 @@ Webhook delivery service. POST an event → fan out to all registered endpoints 
 
 ```bash
 docker compose up -d --build
+until curl -sf localhost:8080/health >/dev/null; do sleep 1; done
 ```
 
 The `migrate` service applies every file in `migrations/` in filename order and exits. The `api` and `worker` wait for it before starting. No manual psql step.
-
-Check it is up:
-
-```bash
-curl localhost:8080/health
-```
 
 Seed an endpoint:
 
@@ -93,6 +92,7 @@ Response 202: `{"event_id":"<uuid>","deliveries":<n>}`
 - **Full jitter backoff** — retry delay is `random() * min(300, 2^attempts)` seconds; spreads retries across the window instead of thundering-herd on a recovering receiver
 - **Dead letters** — after 8 attempts, or any permanent 4xx that is not 408 or 429, the delivery moves to `status = 'dead'` and stops retrying; visible at `GET /dead-letters`
 - **HMAC-SHA256** — the worker serialises the body once, signs that exact byte string, and sends that same string; the receiver verifies the raw buffer before parsing JSON, so re-encoding cannot silently break verification
+- **60-second lease + reclamation** — when a worker claims a delivery it sets `locked_until = now() + 60s`; if that worker dies before marking the row delivered, the lease expires and another worker reclaims the row and re-posts it; delivery is at-least-once and the receiver deduplicates on `webhook-id`
 
 ## Proof script
 
@@ -100,12 +100,13 @@ Response 202: `{"event_id":"<uuid>","deliveries":<n>}`
 bash scripts/proof.sh
 ```
 
-Runs four checks automatically:
+Runs five checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
 3. **Poison** — sets the receiver to return 500; posts 1 event; waits for `status = 'dead'` at `attempts = 8`
 4. **Visibility** — calls `GET /dead-letters`; asserts the poison delivery appears
+5. **Reclamation** — forces a delivery to `in_flight` with an expired lease; asserts another worker picks it back up and delivers it
 
 ## Load test
 
@@ -115,15 +116,27 @@ npx tsx scripts/loadtest.ts 50
 
 Fires N events with `Promise.all`, polls `GET /metrics` until all are delivered, then prints elapsed time and throughput. Change 50 to any N.
 
-## Load test
+To reproduce the numbers below (2 active endpoints → 2000 deliveries), register both endpoints first:
+
+```bash
+curl -X POST localhost:8080/endpoints \
+  -H 'content-type: application/json' \
+  -d '{"url":"http://receiver:9090/sink","secret":"whsec_local"}'
+curl -X POST localhost:8080/endpoints \
+  -H 'content-type: application/json' \
+  -d '{"url":"http://receiver:9090/sink","secret":"whsec_local"}'
+npx tsx scripts/loadtest.ts 1000
+```
 
 **Machine:** Windows 11, WSL2, Docker Desktop — single laptop against a local receiver, not a benchmark.  
 **Date:** 2026-12-19  
 **N:** 1000 events, 2 active endpoints (2000 deliveries total)
 
-```
-sent in 2767ms   throughput 959.7 ev/s (client POST rate)
-```
+Client POST rate (measured once on one laptop):
+
+| events | send_window_s | events_per_s |
+|--------|---------------|--------------|
+| 1000 | 2.15 | 464 |
 
 Per-attempt latency (HTTP POST to receiver):
 
@@ -160,20 +173,6 @@ where e.type = 'loadtest' and d.status = 'delivered';
 | delivered | p50_ms | p95_ms |
 |-----------|--------|--------|
 | 2000 | 1338 | 2054 |
-
-Send window:
-
-```sql
-select count(*) as events,
-  round(extract(epoch from (max(created_at) - min(created_at)))::numeric, 2) as send_window_s,
-  round(count(*) / nullif(extract(epoch from (max(created_at) - min(created_at))), 0)) as events_per_s
-from events
-where type = 'loadtest';
-```
-
-| events | send_window_s | events_per_s |
-|--------|---------------|--------------|
-| 1000 | 2.15 | 464 |
 
 The per-attempt p50 of 3 ms is the HTTP round-trip to the local receiver. The end-to-end p50 of 1338 ms includes the worker poll interval (250 ms sleep when the queue is empty) and the time rows spend waiting to be claimed — that is the number a customer would feel, not the HTTP time alone.
 
