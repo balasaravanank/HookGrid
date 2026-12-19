@@ -2,9 +2,12 @@ import Fastify from 'fastify';
 import pg from 'pg';
 import { requireAdmin, requireKey } from './auth.js';
 import { assertPublicUrl } from './url-guard.js';
+import { rateLimit } from './ratelimit.js';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
-const app = Fastify();
+// trustProxy: req.ip becomes the real caller IP via cloudflared X-Forwarded-For
+// safe only while port is published on 127.0.0.1; if ever bound to 0.0.0.0 this header is spoofable
+const app = Fastify({ trustProxy: true });
 
 app.get('/health',async(_req,reply) => {
   try{
@@ -20,6 +23,8 @@ app.post('/endpoints', { preHandler: requireAdmin }, async (req, reply) => {
   const { url, secret } = req.body as any;
   if (!url || !secret) return reply.code(400).send({ error: 'url and secret required' });
   try { await assertPublicUrl(url); } catch { return reply.code(400).send({ error: 'endpoint_url_not_allowed' }); }
+  const { rows: active } = await pool.query(`select count(*) from endpoints where active`);
+  if (parseInt(active[0].count) >= 5) return reply.code(409).send({ error: 'endpoint_limit_reached' });
   const { rows } = await pool.query(
     `insert into endpoints (url, secret) values ($1, $2) returning id, url, active`,
     [url, secret]
@@ -36,7 +41,7 @@ app.get('/endpoints', { preHandler: requireAdmin }, async () => {
 });
 
 // accept an event and schedule deliveries — the outbox
-app.post('/events', { preHandler: requireKey }, async (req, reply) => {
+app.post('/events', { preHandler: [requireKey, rateLimit] }, async (req, reply) => {
   const idemKey = req.headers['idempotency-key'] as string | undefined;
   if (!idemKey) return reply.code(400).send({ error: 'missing_idempotency_key' });
 
