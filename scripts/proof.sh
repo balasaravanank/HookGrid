@@ -5,16 +5,16 @@ set -uo pipefail
 if grep -qi microsoft /proc/version 2>/dev/null; then
   _HOST=$(ip route | grep default | awk '{print $3}')
   API=${API:-"http://${_HOST}:8080"}
-  RECEIVER=${RECEIVER:-"http://${_HOST}:9090"}
+  RECEIVER=${RECEIVER-"http://${_HOST}:9090"}
 else
   API=${API:-http://localhost:8080}
-  RECEIVER=${RECEIVER:-http://localhost:9090}
+  RECEIVER=${RECEIVER-http://localhost:9090}
 fi
 API_KEY=${API_KEY:-}
 ENDPOINT_SECRET=${ENDPOINT_SECRET:-whsec_local}
 COMPOSE_ARGS=${COMPOSE_ARGS:-}
 
-echo "API=$API  RECEIVER=${RECEIVER:-(internal)}"
+echo "API=$API  RECEIVER=${RECEIVER-(internal)}"
 RUN=$(date +%s)
 FAILS=0
 
