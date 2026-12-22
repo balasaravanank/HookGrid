@@ -202,6 +202,38 @@ else
     && pass "lifecycle" || fail "lifecycle"
 fi
 
+echo "=== Check 7: delivery log ==="
+EP7=$(new_endpoint)
+T0=$(q 'select to_char(now() at time zone $$utc$$, $$YYYY-MM-DD"T"HH24:MI:SS.US"Z"$$)')
+for i in $(seq 1 5); do post_event "proof-log-${i}-${RUN}"; done
+EXPECTED=$(q "select d.id from deliveries d join events e on e.id=d.event_id where e.idempotency_key like 'proof-log-%-${RUN}'")
+
+SEEN="" CUR=""
+for page in $(seq 1 100); do
+  BODY=$(api GET "/deliveries?since=${T0}&limit=2${CUR:+&cursor=$CUR}" | sed '$d')
+  SEEN+=$(echo "$BODY" | grep -o '"id":"[^"]*"' | cut -d'"' -f4)$'\n'
+  CUR=$(echo "$BODY" | sed -n 's/.*"next_cursor":"\([^"]*\)".*/\1/p')
+  [[ -z "$CUR" ]] && break
+done
+
+TOTAL7=$(echo "$EXPECTED" | grep -c . || true)
+DUPES=$(echo "$SEEN" | grep . | sort | uniq -d | wc -l | tr -d ' ')
+MISSING=0
+for id in $EXPECTED; do echo "$SEEN" | grep -qx "$id" || MISSING=$((MISSING+1)); done
+
+ONE=$(echo "$EXPECTED" | head -n1)
+HISTORY=""
+for i in $(seq 1 12); do
+  HISTORY=$(api GET "/deliveries/$ONE/attempts")
+  [[ "$HISTORY" == *'"attempt_no":1'* ]] && break
+  sleep 5
+done
+
+api PATCH "/endpoints/$EP7" '{"active":false}' >/dev/null
+echo "expected=${TOTAL7} pages=${page} duplicates=${DUPES} missing=${MISSING}"
+[[ $TOTAL7 -ge 10 && $DUPES -eq 0 && $MISSING -eq 0 && "$HISTORY" == *'"attempt_no":1'* ]] \
+  && pass "delivery log" || fail "delivery log"
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

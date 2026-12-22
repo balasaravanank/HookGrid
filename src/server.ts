@@ -173,6 +173,67 @@ app.post('/events', { preHandler: [requireKey, rateLimit] }, async (req, reply) 
   }
 });
 
+const STATUSES = ['pending', 'in_flight', 'delivered', 'dead'];
+// Postgres text form, kept as text because a JS Date drops the microseconds the keyset needs
+const PG_TS = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?\+\d\d(:\d\d)?$/;
+
+app.get('/deliveries', { preHandler: requireAdmin }, async (req, reply) => {
+  const { status, endpoint_id, event_id, since, limit, cursor } = req.query as Record<string, unknown>;
+  const bad = (field: string) => reply.code(400).send({ error: 'invalid_query', field });
+
+  const where: string[] = [];
+  const args: unknown[] = [];
+  const arg = (v: unknown) => `$${args.push(v)}`;
+
+  if (status !== undefined) {
+    if (typeof status !== 'string' || !STATUSES.includes(status)) return bad('status');
+    where.push(`status = ${arg(status)}`);
+  }
+  for (const [name, v] of Object.entries({ endpoint_id, event_id })) {
+    if (v === undefined) continue;
+    if (typeof v !== 'string' || !UUID.test(v)) return bad(name);
+    where.push(`${name} = ${arg(v)}`);
+  }
+  if (since !== undefined) {
+    if (typeof since !== 'string' || Number.isNaN(Date.parse(since))) return bad('since');
+    where.push(`created_at >= ${arg(new Date(since).toISOString())}`);
+  }
+  const size = limit === undefined ? 50 : Math.min(Number(limit), 100);
+  if (!Number.isInteger(size) || size < 1) return bad('limit');
+  if (cursor !== undefined) {
+    const [ts, id] = Buffer.from(String(cursor), 'base64url').toString().split('|');
+    if (!PG_TS.test(ts) || !UUID.test(id ?? '')) return bad('cursor');
+    where.push(`(created_at, id) < (${arg(ts)}::timestamptz, ${arg(id)}::uuid)`);
+  }
+
+  // one extra row tells us whether another page exists
+  const { rows } = await pool.query(
+    `select id, event_id, endpoint_id, status, attempts, last_error,
+            next_attempt_at, delivered_at, created_at, created_at::text as cursor_ts
+     from deliveries ${where.length ? 'where ' + where.join(' and ') : ''}
+     order by created_at desc, id desc limit ${arg(size + 1)}`,
+    args
+  );
+  const page = rows.slice(0, size);
+  const last = page[page.length - 1];
+  const next_cursor = rows.length > size
+    ? Buffer.from(`${last.cursor_ts}|${last.id}`).toString('base64url')
+    : null;
+  return { items: page.map(({ cursor_ts, ...item }) => item), next_cursor };
+});
+
+app.get('/deliveries/:id/attempts', { preHandler: requireAdmin }, async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
+  const found = await pool.query(`select 1 from deliveries where id = $1`, [id]);
+  if (!found.rowCount) return reply.code(404).send({ error: 'not_found' });
+  const { rows } = await pool.query(
+    `select attempt_no, status_code, error, duration_ms, created_at
+     from delivery_attempts where delivery_id = $1 order by attempt_no`, [id]
+  );
+  return rows;
+});
+
 app.get('/dead-letters', { preHandler: requireAdmin }, async () => {
   const { rows } = await pool.query(`
     select d.id as delivery_id, d.event_id, e.type as event_type,
