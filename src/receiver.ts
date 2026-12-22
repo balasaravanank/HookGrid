@@ -10,6 +10,7 @@ app.addContentTypeParser('application/json', { parseAs: 'buffer' }, (_req, body:
 
 let failMode = false;
 let failStatus = 500;
+let slowMs = Number(process.env.SLOW_MS ?? 0); // stands in for a slow subscriber
 let secretOverride = ''; // lets the proof script stand in for a subscriber holding another secret
 
 function verify(id: string, ts: string, rawBody: Buffer, sigHeader: string, secret: string): boolean {
@@ -26,6 +27,7 @@ function verify(id: string, ts: string, rawBody: Buffer, sigHeader: string, secr
 
 app.post('/sink', async (req, reply) => {
   if (failMode) return reply.code(failStatus).send({ ok: false });
+  if (slowMs) await new Promise(r => setTimeout(r, slowMs));
 
   const id  = req.headers['webhook-id'] as string;
   const ts  = req.headers['webhook-timestamp'] as string;
@@ -44,6 +46,7 @@ app.post('/_control', async (req, reply) => {
   if (typeof body.fail === 'boolean') failMode = body.fail;
   if (typeof body.status === 'number') failStatus = body.status;
   if (typeof body.secret === 'string') secretOverride = body.secret;
+  if (typeof body.slow_ms === 'number') slowMs = body.slow_ms;
   return { fail: failMode, status: failStatus };
 });
 

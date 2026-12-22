@@ -154,6 +154,14 @@ docker compose start api worker
 
 The dumps sit on the same disk as the database: copy them elsewhere to survive a disk failure.
 
+## Deploying
+
+```bash
+git pull && bash scripts/deploy.sh
+```
+
+On `SIGTERM` the API finishes open requests and the worker finishes the deliveries it has claimed before exiting. The worker gets 90 seconds, longer than the 60 second lease. There is one API container, so requests arriving during the few seconds of replacement fail and the sender should retry with the same `Idempotency-Key`.
+
 ## Schema
 
 | Table | Purpose |
@@ -178,7 +186,7 @@ The dumps sit on the same disk as the database: copy them elsewhere to survive a
 bash scripts/proof.sh
 ```
 
-Runs sixteen checks automatically:
+Runs seventeen checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -196,6 +204,7 @@ Runs sixteen checks automatically:
 14. **Metrics** — the event counter rises and the queue age is a number
 15. **Alert** — with the worker stopped, `watch.sh` alerts; restarting it drains the queue
 16. **Backup** — takes a dump, restores it into a scratch database, and the counts match
+17. **Graceful deploy** — a slow delivery survives a worker stop and a deploy, sent exactly once
 
 ## Unit tests
 

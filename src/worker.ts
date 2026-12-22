@@ -125,8 +125,12 @@ async function sendDelivery(delivery: any) {
   }
 }
 
+// on SIGTERM: claim nothing new, finish the current batch, exit
+let draining = false;
+process.once('SIGTERM', () => { draining = true; });
+
 async function run() {
-  while (true) {
+  while (!draining) {
     const batch = await claim(pool);
     if (batch.length === 0) { await sleep(250); continue; }
 
@@ -137,4 +141,7 @@ async function run() {
   }
 }
 
-run().catch(console.error);
+run().then(() => pool.end()).then(() => process.exit(0)).catch(err => {
+  console.error(err);
+  process.exit(1);
+});

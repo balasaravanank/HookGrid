@@ -465,6 +465,41 @@ rm -rf "$DUMPS"
 echo "dump_bytes=${SIZE} drill_exit=${DRILL_EXIT} retention_exit=${RETENTION_EXIT}"
 [[ ${SIZE:-0} -gt 1024 && $DRILL_EXIT -eq 0 && $RETENTION_EXIT -eq 0 ]] && pass "backup" || fail "backup"
 
+echo "=== Check 17: graceful shutdown and deploy ==="
+# start_slow KEY -> posts an event and returns its delivery id once the POST is under way
+start_slow() {
+  post_event "$1"
+  local id
+  id=$(q "select d.id from deliveries d join events e on e.id=d.event_id where e.idempotency_key='$1' limit 1")
+  for i in $(seq 1 40); do
+    [[ $(q "select status from deliveries where id='$id'") == "in_flight" ]] && break
+    sleep 0.25
+  done
+  echo "$id"
+}
+posts_for() { docker compose $COMPOSE_ARGS logs receiver | grep -c "webhook-id=$1 " || true; }
+
+control '{"slow_ms":8000}'
+# stopping the worker mid-POST must let it finish and exit cleanly
+D1=$(start_slow "proof-drain-${RUN}")
+docker compose $COMPOSE_ARGS stop worker >/dev/null 2>&1
+S1=$(q "select status||':'||attempts from deliveries where id='$D1'")
+EXIT=$(docker inspect -f '{{.State.ExitCode}}' $(docker compose $COMPOSE_ARGS ps -aq worker))
+docker compose $COMPOSE_ARGS start worker >/dev/null 2>&1
+
+# and a deploy mid-POST must produce exactly one delivery
+D2=$(start_slow "proof-deploy-${RUN}")
+API="$API" bash scripts/deploy.sh >/dev/null 2>&1
+DEPLOY=$?
+control '{"slow_ms":0}'
+wait_delivered "$D2"
+S2=$(q "select status||':'||attempts from deliveries where id='$D2'")
+P1=$(posts_for "$D1"); P2=$(posts_for "$D2")
+
+echo "stop=${S1} exit=${EXIT} posts=${P1} deploy_exit=${DEPLOY} deploy=${S2} posts=${P2}"
+[[ "$S1" == "delivered:1" && "$EXIT" == "0" && "$P1" == "1" && $DEPLOY -eq 0 && "$S2" == "delivered:1" && "$P2" == "1" ]] \
+  && pass "graceful deploy" || fail "graceful deploy"
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

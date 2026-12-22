@@ -393,4 +393,11 @@ app.get('/metrics', async (_req, reply) => {
   return metrics(pool);
 });
 
+// let requests in flight finish before a deploy replaces this process
+process.once('SIGTERM', async () => {
+  await app.close();
+  await pool.end();
+  process.exit(0);
+});
+
 app.listen({ port: 8080, host: '::' });

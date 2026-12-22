@@ -25,7 +25,8 @@ services:
 
   api:
     build: .
-    command: npx tsx src/server.ts
+    command: node --import tsx src/server.ts
+    stop_grace_period: 30s
     environment:
       DATABASE_URL: postgres://hookgrid:hookgrid@db:5432/hookgrid
       API_KEY: ${API_KEY:-}
@@ -45,7 +46,8 @@ services:
 
   worker:
     build: .
-    command: npx tsx src/worker.ts
+    command: node --import tsx src/worker.ts
+    stop_grace_period: 90s # longer than the 60s lease, so a POST in progress is never reclaimed
     environment:
       DATABASE_URL: postgres://hookgrid:hookgrid@db:5432/hookgrid
     depends_on:
