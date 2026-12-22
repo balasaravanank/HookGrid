@@ -142,7 +142,7 @@ Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-lev
 bash scripts/proof.sh
 ```
 
-Runs twelve checks automatically:
+Runs thirteen checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -156,6 +156,15 @@ Runs twelve checks automatically:
 10. **Tenant isolation** — one tenant's event never reaches another's endpoint, and another tenant's key sees and changes nothing (needs `API_KEY`)
 11. **Secret rotation** — the new secret verifies, the old one verifies only until it expires (needs `API_KEY`)
 12. **Rate limit** — 20 events to an endpoint limited to 2 per second: never more than 3 in a second, all delivered on their first attempt (needs `API_KEY`)
+13. **Unit tests** — runs `npm test`
+
+## Unit tests
+
+```bash
+npm ci && npm test
+```
+
+Covers the signature, the backoff range, which responses are retried, and lease reclaim. The reclaim test needs `DATABASE_URL` pointing at a throwaway Postgres (it works in its own schema) and is skipped without it.
 
 ## Load test
 

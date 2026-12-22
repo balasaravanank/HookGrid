@@ -421,6 +421,13 @@ else
   [[ "$DONE12" == "20" && ${PEAK:-99} -le 3 && "$MAXATT" == "1" ]] && pass "rate limit" || fail "rate limit"
 fi
 
+echo "=== Check 13: unit tests ==="
+if command -v npm >/dev/null && [[ -d node_modules ]]; then
+  npm test && pass "unit tests" || fail "unit tests"
+else
+  echo "SKIP unit tests (no npm or node_modules on this machine; CI runs them)"
+fi
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

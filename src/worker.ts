@@ -1,12 +1,7 @@
 import pg from 'pg';
-import { createHmac } from 'crypto';
+import { sign, backoffMs, isPermanent, isDead } from './delivery.js';
+import { claim } from './claim.js';
 import { assertPublicUrl } from './url-guard.js';
-
-function sign(deliveryId: string, timestamp: number, rawBody: string, secret: string): string {
-  const key = Buffer.from(secret.replace(/^whsec_/, ''), 'base64');
-  const content = `${deliveryId}.${timestamp}.${rawBody}`;
-  return 'v1,' + createHmac('sha256', key).update(content).digest('base64');
-}
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
@@ -19,41 +14,6 @@ function takeToken(endpointId: string, perSec: number): boolean {
   if (now < (nextSlot.get(endpointId) ?? 0)) return false;
   nextSlot.set(endpointId, now + 1000 / perSec);
   return true;
-}
-
-async function claim() {
-  // short transaction: lock rows, update status, commit, release
-  const client = await pool.connect();
-  try {
-    await client.query('begin');
-    const { rows } = await client.query(`
-      with claimed as (
-        select id from deliveries
-        where (
-          (status = 'pending' and next_attempt_at <= now() and (locked_until is null or locked_until < now()))
-          or (status = 'in_flight' and locked_until < now())
-        )
-        order by next_attempt_at
-        limit 10
-        for update skip locked
-      )
-      update deliveries d
-        set status = 'in_flight',
-            locked_until = now() + interval '60 seconds',
-            attempts = attempts + 1,
-            updated_at = now()
-      from claimed c
-      where d.id = c.id
-      returning d.*
-    `);
-    await client.query('commit');
-    return rows;
-  } catch (err) {
-    await client.query('rollback');
-    throw err;
-  } finally {
-    client.release(); // released before any HTTP call
-  }
 }
 
 async function sendDelivery(delivery: any) {
@@ -139,12 +99,8 @@ async function sendDelivery(delivery: any) {
         [delivery.id]
       );
     } else {
-      const permanent4xx = statusCode && statusCode >= 400 && statusCode < 500
-                           && statusCode !== 408 && statusCode !== 429;
-      const dead = delivery.attempts >= 8 || permanent4xx;
-
-      if (dead) {
-        const lastError = permanent4xx ? 'http_4xx' : (error ?? 'max_attempts_exceeded');
+      if (isDead(delivery.attempts, statusCode)) {
+        const lastError = isPermanent(statusCode) ? 'http_4xx' : (error ?? 'max_attempts_exceeded');
         console.log(`dead: delivery=${delivery.id} attempts=${delivery.attempts} error=${lastError}`);
         await client.query(
           `update deliveries set status='dead', locked_until=null,
@@ -152,9 +108,7 @@ async function sendDelivery(delivery: any) {
           [delivery.id, lastError]
         );
       } else {
-        // full jitter: random delay up to 2^attempts seconds, capped at 300s
-        const maxDelay = Math.min(300, Math.pow(2, delivery.attempts));
-        const nextAttempt = new Date(Date.now() + Math.random() * maxDelay * 1000);
+        const nextAttempt = new Date(Date.now() + backoffMs(delivery.attempts));
         await client.query(
           `update deliveries set status='pending', locked_until=null,
            last_error=$2, next_attempt_at=$3, updated_at=now() where id=$1`,
@@ -173,7 +127,7 @@ async function sendDelivery(delivery: any) {
 
 async function run() {
   while (true) {
-    const batch = await claim();
+    const batch = await claim(pool);
     if (batch.length === 0) { await sleep(250); continue; }
 
     const results = await Promise.allSettled(batch.map(d => sendDelivery(d)));
