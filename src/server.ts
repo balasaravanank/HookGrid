@@ -40,6 +40,84 @@ app.get('/endpoints', { preHandler: requireAdmin }, async () => {
   return rows;
 });
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+app.get('/endpoints/:id', { preHandler: requireAdmin }, async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
+  const { rows } = await pool.query(
+    `select id, url, active, created_at from endpoints where id = $1`, [id]
+  );
+  if (!rows.length) return reply.code(404).send({ error: 'not_found' });
+  const stats = await pool.query(
+    `select status, count(*)::int as n, max(delivered_at) as last
+     from deliveries where endpoint_id = $1 group by status`, [id]
+  );
+  const deliveries = { pending: 0, in_flight: 0, delivered: 0, dead: 0 } as Record<string, number>;
+  for (const r of stats.rows) deliveries[r.status] = r.n;
+  const last_delivery_at = stats.rows.find(r => r.status === 'delivered')?.last ?? null;
+  return { ...rows[0], deliveries, last_delivery_at };
+});
+
+app.patch('/endpoints/:id', { preHandler: requireAdmin }, async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
+  const { url, secret, active } = (req.body ?? {}) as any;
+  if (url === undefined && secret === undefined && active === undefined)
+    return reply.code(400).send({ error: 'nothing_to_update' });
+  if ((url !== undefined && (typeof url !== 'string' || !url))
+      || (secret !== undefined && (typeof secret !== 'string' || !secret))
+      || (active !== undefined && typeof active !== 'boolean'))
+    return reply.code(400).send({ error: 'invalid_field' });
+  if (url !== undefined) {
+    try { await assertPublicUrl(url); } catch { return reply.code(400).send({ error: 'endpoint_url_not_allowed' }); }
+  }
+  if (active === true) {
+    const { rows } = await pool.query(
+      `select count(*) from endpoints where active and id <> $1`, [id]
+    );
+    if (parseInt(rows[0].count) >= 5) return reply.code(409).send({ error: 'endpoint_limit_reached' });
+  }
+  const { rows } = await pool.query(
+    `update endpoints set url = coalesce($2, url), secret = coalesce($3, secret),
+       active = coalesce($4, active)
+     where id = $1 returning id, url, active, created_at`,
+    [id, url ?? null, secret ?? null, active ?? null]
+  );
+  if (!rows.length) return reply.code(404).send({ error: 'not_found' });
+  return rows[0];
+});
+
+app.delete('/endpoints/:id', { preHandler: requireAdmin }, async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
+  const client = await pool.connect();
+  try {
+    await client.query('begin');
+    // lock first: an in-flight POST /events must commit before we count, or the cascade erases its row
+    const ep = await client.query(`select 1 from endpoints where id = $1 for update`, [id]);
+    if (!ep.rowCount) {
+      await client.query('rollback');
+      return reply.code(404).send({ error: 'not_found' });
+    }
+    const { rows } = await client.query(
+      `select count(*)::int as n from deliveries where endpoint_id = $1`, [id]
+    );
+    if (rows[0].n > 0) {
+      await client.query('rollback');
+      return reply.code(409).send({ error: 'endpoint_has_deliveries', deliveries: rows[0].n });
+    }
+    await client.query(`delete from endpoints where id = $1`, [id]);
+    await client.query('commit');
+    return reply.code(204).send();
+  } catch (err) {
+    await client.query('rollback');
+    throw err;
+  } finally {
+    client.release();
+  }
+});
+
 // accept an event and schedule deliveries — the outbox
 app.post('/events', { preHandler: [requireKey, rateLimit] }, async (req, reply) => {
   const idemKey = req.headers['idempotency-key'] as string | undefined;

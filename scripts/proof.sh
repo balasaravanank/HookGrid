@@ -153,6 +153,55 @@ else
   [[ $RECLAIMED == true ]] && pass "reclamation" || fail "reclamation"
 fi
 
+echo "=== Check 6: endpoint lifecycle ==="
+# api METHOD PATH [JSON] -> prints body, then the status code on its own line
+api() {
+  local data=()
+  [[ -n "${3:-}" ]] && data=(-H 'content-type: application/json' -d "$3")
+  curl -s -w '\n%{http_code}' -X "$1" "$API$2" "${AUTH_ARGS[@]}" "${data[@]}"
+}
+new_endpoint() {
+  api POST /endpoints "{\"url\":\"http://receiver:9090/sink\",\"secret\":\"$ENDPOINT_SECRET\"}" \
+    | sed -n 's/.*"id":"\([^"]*\)".*/\1/p'
+}
+# post_event KEY -> posts an event
+post_event() {
+  curl -s -o /dev/null -XPOST "$API/events" "${AUTH_ARGS[@]}" -H "Idempotency-Key: $1" \
+    -H 'content-type: application/json' -d '{"type":"proof_lifecycle","data":{}}'
+}
+# rows_for KEY STATUS_PATTERN -> deliveries of that event to the lifecycle endpoint
+rows_for() {
+  q "select count(*) from deliveries d join events e on e.id=d.event_id where e.idempotency_key='$1' and d.endpoint_id='${EP6}' and d.status like '$2'"
+}
+
+EP6=$(new_endpoint)
+if [[ -z "$EP6" ]]; then
+  fail "lifecycle (could not register endpoint)"
+else
+  api PATCH "/endpoints/$EP6" '{"active":false}' >/dev/null
+  post_event "proof-paused-${RUN}"
+  PAUSED=$(rows_for "proof-paused-${RUN}" '%')
+
+  api PATCH "/endpoints/$EP6" '{"active":true}' >/dev/null
+  post_event "proof-resumed-${RUN}"
+  RESUMED=0
+  for i in $(seq 1 12); do
+    RESUMED=$(rows_for "proof-resumed-${RUN}" 'delivered')
+    [[ "$RESUMED" == "1" ]] && break
+    sleep 5
+  done
+
+  DEL=$(api DELETE "/endpoints/$EP6")
+  # a never-used endpoint must still be deletable
+  api PATCH "/endpoints/$EP6" '{"active":false}' >/dev/null
+  FRESH=$(new_endpoint)
+  DEL_FRESH=$(api DELETE "/endpoints/$FRESH" | tail -n1)
+
+  echo "paused=${PAUSED} resumed=${RESUMED} delete=[$(echo $DEL)] delete_fresh=${DEL_FRESH}"
+  [[ "$PAUSED" == "0" && "$RESUMED" == "1" && "$DEL" == *'"deliveries":1'*409 && "$DEL_FRESH" == "204" ]] \
+    && pass "lifecycle" || fail "lifecycle"
+fi
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"
