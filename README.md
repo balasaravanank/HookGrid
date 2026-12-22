@@ -80,7 +80,14 @@ You should see `verified=true`. That only appears when the receiver's `RECEIVER_
 | GET | `/dead-letters` | Deliveries that exhausted all retry attempts |
 | POST | `/deliveries/:id/replay` | Requeue a dead delivery with the same `webhook-id` |
 | POST | `/dead-letters/replay` | Requeue dead deliveries in bulk; optional `endpoint_id`, `since` |
+| POST | `/keys` | Issue an API key; the key is shown once (admin only) |
+| GET | `/keys` | List keys by name and prefix (admin only) |
+| DELETE | `/keys/:id` | Revoke a key (admin only) |
 | GET | `/metrics` | Prometheus text: delivery counts by status, total events |
+
+### Authentication
+
+Send `Authorization: Bearer <key>`. The `API_KEY` environment variable is the admin key and the only one that can manage `/keys`. Issued keys (`hg_live_…`) work on every other route and are stored only as a SHA-256 hash. With `API_KEY` unset, auth is off (local development). `/health` and `/metrics` are always open.
 
 ### POST /events
 
@@ -116,7 +123,7 @@ Response 202: `{"event_id":"<uuid>","deliveries":<n>}`
 bash scripts/proof.sh
 ```
 
-Runs eight checks automatically:
+Runs nine checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -126,6 +133,7 @@ Runs eight checks automatically:
 6. **Lifecycle** — a paused endpoint gets no delivery, a resumed one does; deleting it returns 409, deleting an unused one succeeds
 7. **Delivery log** — pages through `GET /deliveries` two rows at a time; asserts no duplicates and no gaps
 8. **Replay** — replays a dead delivery, singly and in bulk; asserts the receiver gets the same `webhook-id` again
+9. **API keys** — an issued key works, a revoked one gets 401, others keep working, no plaintext is listed or stored (needs `API_KEY`)
 
 ## Load test
 

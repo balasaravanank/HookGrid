@@ -1,10 +1,9 @@
 import Fastify from 'fastify';
-import pg from 'pg';
-import { requireAdmin, requireKey } from './auth.js';
+import { pool } from './db.js';
+import { requireAdmin, requireOperator, requireKey, newKey, hashKey } from './auth.js';
 import { assertPublicUrl } from './url-guard.js';
 import { rateLimit } from './ratelimit.js';
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 // trustProxy: req.ip becomes the real caller IP via cloudflared X-Forwarded-For
 // safe only while port is published on 127.0.0.1; if ever bound to 0.0.0.0 this header is spoofable
 const app = Fastify({ trustProxy: true });
@@ -19,7 +18,7 @@ app.get('/health',async(_req,reply) => {
 });
 
 // register a webhook endpoint
-app.post('/endpoints', { preHandler: requireAdmin }, async (req, reply) => {
+app.post('/endpoints', { preHandler: requireOperator }, async (req, reply) => {
   const { url, secret } = req.body as any;
   if (!url || !secret) return reply.code(400).send({ error: 'url and secret required' });
   try { await assertPublicUrl(url); } catch { return reply.code(400).send({ error: 'endpoint_url_not_allowed' }); }
@@ -32,7 +31,7 @@ app.post('/endpoints', { preHandler: requireAdmin }, async (req, reply) => {
   return reply.code(201).send(rows[0]);
 });
 
-app.get('/endpoints', { preHandler: requireAdmin }, async () => {
+app.get('/endpoints', { preHandler: requireOperator }, async () => {
   // never return secret
   const { rows } = await pool.query(
     `select id, url, active, created_at from endpoints order by created_at`
@@ -42,7 +41,7 @@ app.get('/endpoints', { preHandler: requireAdmin }, async () => {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-app.get('/endpoints/:id', { preHandler: requireAdmin }, async (req, reply) => {
+app.get('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
   const { rows } = await pool.query(
@@ -59,7 +58,7 @@ app.get('/endpoints/:id', { preHandler: requireAdmin }, async (req, reply) => {
   return { ...rows[0], deliveries, last_delivery_at };
 });
 
-app.patch('/endpoints/:id', { preHandler: requireAdmin }, async (req, reply) => {
+app.patch('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
   const { url, secret, active } = (req.body ?? {}) as any;
@@ -88,7 +87,7 @@ app.patch('/endpoints/:id', { preHandler: requireAdmin }, async (req, reply) => 
   return rows[0];
 });
 
-app.delete('/endpoints/:id', { preHandler: requireAdmin }, async (req, reply) => {
+app.delete('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
   const client = await pool.connect();
@@ -177,7 +176,7 @@ const STATUSES = ['pending', 'in_flight', 'delivered', 'dead'];
 // Postgres text form, kept as text because a JS Date drops the microseconds the keyset needs
 const PG_TS = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?\+\d\d(:\d\d)?$/;
 
-app.get('/deliveries', { preHandler: requireAdmin }, async (req, reply) => {
+app.get('/deliveries', { preHandler: requireOperator }, async (req, reply) => {
   const { status, endpoint_id, event_id, since, limit, cursor } = req.query as Record<string, unknown>;
   const bad = (field: string) => reply.code(400).send({ error: 'invalid_query', field });
 
@@ -222,7 +221,7 @@ app.get('/deliveries', { preHandler: requireAdmin }, async (req, reply) => {
   return { items: page.map(({ cursor_ts, ...item }) => item), next_cursor };
 });
 
-app.get('/deliveries/:id/attempts', { preHandler: requireAdmin }, async (req, reply) => {
+app.get('/deliveries/:id/attempts', { preHandler: requireOperator }, async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
   const found = await pool.query(`select 1 from deliveries where id = $1`, [id]);
@@ -238,7 +237,7 @@ app.get('/deliveries/:id/attempts', { preHandler: requireAdmin }, async (req, re
 const REPLAY = `update deliveries set status = 'pending', next_attempt_at = now(), attempts = 0,
   last_error = null, locked_until = null, replay_count = replay_count + 1, updated_at = now()`;
 
-app.post('/deliveries/:id/replay', { preHandler: requireAdmin }, async (req, reply) => {
+app.post('/deliveries/:id/replay', { preHandler: requireOperator }, async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
   const { rows } = await pool.query(
@@ -250,7 +249,7 @@ app.post('/deliveries/:id/replay', { preHandler: requireAdmin }, async (req, rep
   return reply.code(409).send({ error: 'not_dead', status: found.rows[0].status });
 });
 
-app.post('/dead-letters/replay', { preHandler: requireAdmin }, async (req, reply) => {
+app.post('/dead-letters/replay', { preHandler: requireOperator }, async (req, reply) => {
   const body = (req.body ?? {}) as Record<string, unknown>;
   // a misspelled filter must not turn into "replay everything"
   if (typeof body !== 'object' || Array.isArray(body)
@@ -279,7 +278,7 @@ app.post('/dead-letters/replay', { preHandler: requireAdmin }, async (req, reply
   return reply.code(202).send({ replayed: rowCount });
 });
 
-app.get('/dead-letters', { preHandler: requireAdmin }, async () => {
+app.get('/dead-letters', { preHandler: requireOperator }, async () => {
   const { rows } = await pool.query(`
     select d.id as delivery_id, d.event_id, e.type as event_type,
            ep.url as endpoint_url, d.attempts, d.replay_count, d.last_error, d.updated_at
@@ -291,6 +290,36 @@ app.get('/dead-letters', { preHandler: requireAdmin }, async () => {
     limit 100
   `);
   return rows;
+});
+
+app.post('/keys', { preHandler: requireAdmin }, async (req, reply) => {
+  const { name } = (req.body ?? {}) as any;
+  if (typeof name !== 'string' || !name || name.length > 100)
+    return reply.code(400).send({ error: 'name required' });
+  const key = newKey();
+  const { rows } = await pool.query(
+    `insert into api_keys (name, key_hash, prefix) values ($1, $2, $3)
+     returning id, name, prefix, created_at`,
+    [name, hashKey(key), key.slice(0, 12)]
+  );
+  return reply.code(201).send({ ...rows[0], key }); // the only time the key is shown
+});
+
+app.get('/keys', { preHandler: requireAdmin }, async () => {
+  const { rows } = await pool.query(
+    `select id, name, prefix, created_at, last_used_at, revoked_at from api_keys order by created_at`
+  );
+  return rows;
+});
+
+app.delete('/keys/:id', { preHandler: requireAdmin }, async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
+  const { rowCount } = await pool.query(
+    `update api_keys set revoked_at = coalesce(revoked_at, now()) where id = $1`, [id]
+  );
+  if (!rowCount) return reply.code(404).send({ error: 'not_found' });
+  return reply.code(204).send();
 });
 
 app.get('/metrics', async (_req, reply) => {
@@ -310,4 +339,4 @@ app.get('/metrics', async (_req, reply) => {
   return lines.join('\n') + '\n';
 });
 
-app.listen({ port: 8080, host: '::' });
+app.listen({ port: 8080, host: '::' });

@@ -5,6 +5,8 @@ on: [push, pull_request]
 jobs:
   proof:
     runs-on: ubuntu-latest
+    env:
+      API_KEY: ci-only-throwaway-admin-key # not a secret: lets the proof run with auth on
     steps:
       - uses: actions/checkout@v4
 

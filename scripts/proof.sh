@@ -267,6 +267,39 @@ else
     && pass "replay" || fail "replay"
 fi
 
+echo "=== Check 9: API keys ==="
+# code KEY METHOD PATH [JSON] -> status code only, authenticated as KEY
+code() {
+  local data=()
+  [[ -n "${4:-}" ]] && data=(-H 'content-type: application/json' -d "$4")
+  curl -s -o /dev/null -w '%{http_code}' -X "$2" "$API$3" -H "authorization: Bearer $1" \
+    -H "Idempotency-Key: proof-key-${RUN}" "${data[@]}"
+}
+field() { sed -n "s/.*\"$1\":\"\([^\"]*\)\".*/\1/p"; }
+
+if [[ -z "$API_KEY" ]]; then
+  echo "SKIP API keys (API_KEY unset, auth is off)"
+else
+  A=$(api POST /keys "{\"name\":\"proof-a-${RUN}\"}")
+  B=$(api POST /keys "{\"name\":\"proof-b-${RUN}\"}")
+  KA=$(echo "$A" | field key); IDA=$(echo "$A" | field id)
+  KB=$(echo "$B" | field key); IDB=$(echo "$B" | field id)
+
+  READ=$(code "$KA" GET /endpoints)
+  SEND=$(code "$KA" POST /events '{"type":"proof_key","data":{}}')
+  MANAGE=$(code "$KA" GET /keys)
+  api DELETE "/keys/$IDA" >/dev/null
+  AFTER=$(code "$KA" GET /endpoints)
+  OTHER=$(code "$KB" GET /endpoints)
+  LEAKS=$(api GET /keys | grep -c -e "$KA" -e "$KB" || true)
+  STORED=$(q "select count(*) from api_keys where key_hash in ('$KA','$KB') or prefix in ('$KA','$KB')")
+  api DELETE "/keys/$IDB" >/dev/null
+
+  echo "read=${READ} send=${SEND} manage=${MANAGE} revoked=${AFTER} other=${OTHER} leaks=${LEAKS} stored_plain=${STORED}"
+  [[ -n "$KA" && "$READ $SEND $MANAGE $AFTER $OTHER" == "200 202 401 401 200" && "$LEAKS" == "0" && "$STORED" == "0" ]] \
+    && pass "API keys" || fail "API keys"
+fi
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"
