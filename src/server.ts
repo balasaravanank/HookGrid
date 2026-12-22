@@ -1,6 +1,6 @@
 import Fastify from 'fastify';
 import { pool } from './db.js';
-import { requireAdmin, requireOperator, requireKey, newKey, hashKey } from './auth.js';
+import { requireAdmin, requireOperator, requireKey, newKey, hashKey, DEFAULT_TENANT } from './auth.js';
 import { assertPublicUrl } from './url-guard.js';
 import { rateLimit } from './ratelimit.js';
 
@@ -22,19 +22,22 @@ app.post('/endpoints', { preHandler: requireOperator }, async (req, reply) => {
   const { url, secret } = req.body as any;
   if (!url || !secret) return reply.code(400).send({ error: 'url and secret required' });
   try { await assertPublicUrl(url); } catch { return reply.code(400).send({ error: 'endpoint_url_not_allowed' }); }
-  const { rows: active } = await pool.query(`select count(*) from endpoints where active`);
+  const { rows: active } = await pool.query(
+    `select count(*) from endpoints where active and tenant_id = $1`, [req.tenantId]
+  );
   if (parseInt(active[0].count) >= 5) return reply.code(409).send({ error: 'endpoint_limit_reached' });
   const { rows } = await pool.query(
-    `insert into endpoints (url, secret) values ($1, $2) returning id, url, active`,
-    [url, secret]
+    `insert into endpoints (url, secret, tenant_id) values ($1, $2, $3) returning id, url, active`,
+    [url, secret, req.tenantId]
   );
   return reply.code(201).send(rows[0]);
 });
 
-app.get('/endpoints', { preHandler: requireOperator }, async () => {
+app.get('/endpoints', { preHandler: requireOperator }, async req => {
   // never return secret
   const { rows } = await pool.query(
-    `select id, url, active, created_at from endpoints order by created_at`
+    `select id, url, active, created_at from endpoints where tenant_id = $1 order by created_at`,
+    [req.tenantId]
   );
   return rows;
 });
@@ -45,7 +48,7 @@ app.get('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) =>
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
   const { rows } = await pool.query(
-    `select id, url, active, created_at from endpoints where id = $1`, [id]
+    `select id, url, active, created_at from endpoints where id = $1 and tenant_id = $2`, [id, req.tenantId]
   );
   if (!rows.length) return reply.code(404).send({ error: 'not_found' });
   const stats = await pool.query(
@@ -73,15 +76,15 @@ app.patch('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) 
   }
   if (active === true) {
     const { rows } = await pool.query(
-      `select count(*) from endpoints where active and id <> $1`, [id]
+      `select count(*) from endpoints where active and id <> $1 and tenant_id = $2`, [id, req.tenantId]
     );
     if (parseInt(rows[0].count) >= 5) return reply.code(409).send({ error: 'endpoint_limit_reached' });
   }
   const { rows } = await pool.query(
     `update endpoints set url = coalesce($2, url), secret = coalesce($3, secret),
        active = coalesce($4, active)
-     where id = $1 returning id, url, active, created_at`,
-    [id, url ?? null, secret ?? null, active ?? null]
+     where id = $1 and tenant_id = $5 returning id, url, active, created_at`,
+    [id, url ?? null, secret ?? null, active ?? null, req.tenantId]
   );
   if (!rows.length) return reply.code(404).send({ error: 'not_found' });
   return rows[0];
@@ -94,7 +97,7 @@ app.delete('/endpoints/:id', { preHandler: requireOperator }, async (req, reply)
   try {
     await client.query('begin');
     // lock first: an in-flight POST /events must commit before we count, or the cascade erases its row
-    const ep = await client.query(`select 1 from endpoints where id = $1 for update`, [id]);
+    const ep = await client.query(`select 1 from endpoints where id = $1 and tenant_id = $2 for update`, [id, req.tenantId]);
     if (!ep.rowCount) {
       await client.query('rollback');
       return reply.code(404).send({ error: 'not_found' });
@@ -137,16 +140,16 @@ app.post('/events', { preHandler: [requireKey, rateLimit] }, async (req, reply) 
 
     try {
       const ev = await client.query(
-        `insert into events (idempotency_key, type, payload) values ($1, $2, $3) returning id`,
-        [idemKey, body.type, body.data]
+        `insert into events (idempotency_key, type, payload, tenant_id) values ($1, $2, $3, $4) returning id`,
+        [idemKey, body.type, body.data, req.tenantId]
       );
       eventId = ev.rows[0].id;
 
       // fan out to every active endpoint in the same transaction
       const del = await client.query(
         `insert into deliveries (event_id, endpoint_id)
-         select $1, id from endpoints where active`,
-        [eventId]
+         select $1, id from endpoints where active and tenant_id = $2`,
+        [eventId, req.tenantId]
       );
       deliveries = del.rowCount ?? 0;
       await client.query('commit');
@@ -157,7 +160,7 @@ app.post('/events', { preHandler: [requireKey, rateLimit] }, async (req, reply) 
 
       // idempotent replay: return the original event's data
       const existing = await pool.query(
-        `select id from events where idempotency_key = $1`, [idemKey]
+        `select id from events where idempotency_key = $1 and tenant_id = $2`, [idemKey, req.tenantId]
       );
       eventId = existing.rows[0].id;
       const count = await pool.query(
@@ -172,6 +175,9 @@ app.post('/events', { preHandler: [requireKey, rateLimit] }, async (req, reply) 
   }
 });
 
+// deliveries carry no tenant of their own: they belong to their endpoint's
+const owned = (n: number) => `endpoint_id in (select id from endpoints where tenant_id = $${n})`;
+
 const STATUSES = ['pending', 'in_flight', 'delivered', 'dead'];
 // Postgres text form, kept as text because a JS Date drops the microseconds the keyset needs
 const PG_TS = /^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d(\.\d+)?\+\d\d(:\d\d)?$/;
@@ -183,6 +189,7 @@ app.get('/deliveries', { preHandler: requireOperator }, async (req, reply) => {
   const where: string[] = [];
   const args: unknown[] = [];
   const arg = (v: unknown) => `$${args.push(v)}`;
+  where.push(owned(args.push(req.tenantId)));
 
   if (status !== undefined) {
     if (typeof status !== 'string' || !STATUSES.includes(status)) return bad('status');
@@ -209,7 +216,7 @@ app.get('/deliveries', { preHandler: requireOperator }, async (req, reply) => {
   const { rows } = await pool.query(
     `select id, event_id, endpoint_id, status, attempts, last_error,
             next_attempt_at, delivered_at, created_at, created_at::text as cursor_ts
-     from deliveries ${where.length ? 'where ' + where.join(' and ') : ''}
+     from deliveries where ${where.join(' and ')}
      order by created_at desc, id desc limit ${arg(size + 1)}`,
     args
   );
@@ -224,7 +231,7 @@ app.get('/deliveries', { preHandler: requireOperator }, async (req, reply) => {
 app.get('/deliveries/:id/attempts', { preHandler: requireOperator }, async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
-  const found = await pool.query(`select 1 from deliveries where id = $1`, [id]);
+  const found = await pool.query(`select 1 from deliveries where id = $1 and ${owned(2)}`, [id, req.tenantId]);
   if (!found.rowCount) return reply.code(404).send({ error: 'not_found' });
   const { rows } = await pool.query(
     `select attempt_no, status_code, error, duration_ms, created_at
@@ -241,10 +248,11 @@ app.post('/deliveries/:id/replay', { preHandler: requireOperator }, async (req, 
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
   const { rows } = await pool.query(
-    `${REPLAY} where id = $1 and status = 'dead' returning id, status, replay_count`, [id]
+    `${REPLAY} where id = $1 and ${owned(2)} and status = 'dead' returning id, status, replay_count`,
+    [id, req.tenantId]
   );
   if (rows.length) return reply.code(202).send(rows[0]);
-  const found = await pool.query(`select status from deliveries where id = $1`, [id]);
+  const found = await pool.query(`select status from deliveries where id = $1 and ${owned(2)}`, [id, req.tenantId]);
   if (!found.rowCount) return reply.code(404).send({ error: 'not_found' });
   return reply.code(409).send({ error: 'not_dead', status: found.rows[0].status });
 });
@@ -257,8 +265,8 @@ app.post('/dead-letters/replay', { preHandler: requireOperator }, async (req, re
     return reply.code(400).send({ error: 'invalid_body' });
   const { endpoint_id, since } = body;
 
-  const where = [`status = 'dead'`];
-  const args: unknown[] = [];
+  const where = [`status = 'dead'`, owned(1)];
+  const args: unknown[] = [req.tenantId];
   if (endpoint_id !== undefined) {
     if (typeof endpoint_id !== 'string' || !UUID.test(endpoint_id))
       return reply.code(400).send({ error: 'invalid_body' });
@@ -269,8 +277,10 @@ app.post('/dead-letters/replay', { preHandler: requireOperator }, async (req, re
       return reply.code(400).send({ error: 'invalid_body' });
     where.push(`updated_at >= $${args.push(new Date(since).toISOString())}`);
   }
-  if (!args.length) {
-    const { rows } = await pool.query(`select count(*)::int as n from deliveries where status = 'dead'`);
+  if (args.length === 1) {
+    const { rows } = await pool.query(
+      `select count(*)::int as n from deliveries where ${where.join(' and ')}`, args
+    );
     if (rows[0].n > 500)
       return reply.code(409).send({ error: 'too_many_to_replay_unfiltered', dead: rows[0].n });
   }
@@ -278,36 +288,54 @@ app.post('/dead-letters/replay', { preHandler: requireOperator }, async (req, re
   return reply.code(202).send({ replayed: rowCount });
 });
 
-app.get('/dead-letters', { preHandler: requireOperator }, async () => {
+app.get('/dead-letters', { preHandler: requireOperator }, async req => {
   const { rows } = await pool.query(`
     select d.id as delivery_id, d.event_id, e.type as event_type,
            ep.url as endpoint_url, d.attempts, d.replay_count, d.last_error, d.updated_at
     from deliveries d
     join events e on e.id = d.event_id
     join endpoints ep on ep.id = d.endpoint_id
-    where d.status = 'dead'
+    where d.status = 'dead' and ep.tenant_id = $1
     order by d.updated_at desc
     limit 100
-  `);
+  `, [req.tenantId]);
+  return rows;
+});
+
+app.post('/tenants', { preHandler: requireAdmin }, async (req, reply) => {
+  const { name } = (req.body ?? {}) as any;
+  if (typeof name !== 'string' || !name || name.length > 100)
+    return reply.code(400).send({ error: 'name required' });
+  const { rows } = await pool.query(
+    `insert into tenants (name) values ($1) returning id, name, created_at`, [name]
+  );
+  return reply.code(201).send(rows[0]);
+});
+
+app.get('/tenants', { preHandler: requireAdmin }, async () => {
+  const { rows } = await pool.query(`select id, name, created_at from tenants order by created_at`);
   return rows;
 });
 
 app.post('/keys', { preHandler: requireAdmin }, async (req, reply) => {
-  const { name } = (req.body ?? {}) as any;
+  const { name, tenant_id = DEFAULT_TENANT } = (req.body ?? {}) as any;
   if (typeof name !== 'string' || !name || name.length > 100)
     return reply.code(400).send({ error: 'name required' });
+  const tenant = typeof tenant_id === 'string' && UUID.test(tenant_id)
+    && (await pool.query(`select 1 from tenants where id = $1`, [tenant_id])).rowCount;
+  if (!tenant) return reply.code(400).send({ error: 'unknown_tenant' });
   const key = newKey();
   const { rows } = await pool.query(
-    `insert into api_keys (name, key_hash, prefix) values ($1, $2, $3)
-     returning id, name, prefix, created_at`,
-    [name, hashKey(key), key.slice(0, 12)]
+    `insert into api_keys (name, key_hash, prefix, tenant_id) values ($1, $2, $3, $4)
+     returning id, tenant_id, name, prefix, created_at`,
+    [name, hashKey(key), key.slice(0, 12), tenant_id]
   );
   return reply.code(201).send({ ...rows[0], key }); // the only time the key is shown
 });
 
 app.get('/keys', { preHandler: requireAdmin }, async () => {
   const { rows } = await pool.query(
-    `select id, name, prefix, created_at, last_used_at, revoked_at from api_keys order by created_at`
+    `select id, tenant_id, name, prefix, created_at, last_used_at, revoked_at from api_keys order by created_at`
   );
   return rows;
 });

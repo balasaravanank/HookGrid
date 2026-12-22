@@ -49,7 +49,7 @@ if ! curl -sf "$API/health" >/dev/null; then
 fi
 
 # ensure receiver endpoint exists
-EP=$(q "select count(*) from endpoints where url='http://receiver:9090/sink' and active=true")
+EP=$(q "select count(*) from endpoints where url='http://receiver:9090/sink' and active=true and tenant_id='00000000-0000-0000-0000-000000000001'")
 if [[ "${EP:-0}" -eq 0 ]]; then
   curl -sf -XPOST "$API/endpoints" "${AUTH_ARGS[@]}" -H 'content-type: application/json' \
     -d "{\"url\":\"http://receiver:9090/sink\",\"secret\":\"$ENDPOINT_SECRET\"}" >/dev/null
@@ -298,6 +298,55 @@ else
   echo "read=${READ} send=${SEND} manage=${MANAGE} revoked=${AFTER} other=${OTHER} leaks=${LEAKS} stored_plain=${STORED}"
   [[ -n "$KA" && "$READ $SEND $MANAGE $AFTER $OTHER" == "200 202 401 401 200" && "$LEAKS" == "0" && "$STORED" == "0" ]] \
     && pass "API keys" || fail "API keys"
+fi
+
+echo "=== Check 10: tenant isolation ==="
+# as KEY METHOD PATH [JSON] [IDEMPOTENCY] -> body, then the status code on its own line
+as() {
+  local data=()
+  [[ -n "${4:-}" ]] && data=(-H 'content-type: application/json' -d "$4")
+  curl -s -w '\n%{http_code}' -X "$2" "$API$3" -H "authorization: Bearer $1" \
+    -H "Idempotency-Key: ${5:-none}" "${data[@]}"
+}
+
+if [[ -z "$API_KEY" ]]; then
+  echo "SKIP tenant isolation (API_KEY unset, auth is off)"
+else
+  # creates a tenant, key and endpoint for A and B: sets KEY_N, KEYID_N, EP_N
+  for N in A B; do
+    TID=$(api POST /tenants "{\"name\":\"proof-$N-${RUN}\"}" | field id)
+    K=$(api POST /keys "{\"name\":\"proof-$N-${RUN}\",\"tenant_id\":\"$TID\"}")
+    printf -v "KEY_$N" '%s' "$(echo "$K" | field key)"
+    printf -v "KEYID_$N" '%s' "$(echo "$K" | field id)"
+    V="KEY_$N"
+    printf -v "EP_$N" '%s' "$(as "${!V}" POST /endpoints "{\"url\":\"http://receiver:9090/sink\",\"secret\":\"$ENDPOINT_SECRET\"}" | field id)"
+  done
+
+  EVENT='{"type":"proof_tenant","data":{}}'
+  EVA=$(as "$KEY_A" POST /events "$EVENT" "proof-tenant-${RUN}" | field event_id)
+  EVB=$(as "$KEY_B" POST /events "$EVENT" "proof-tenant-${RUN}" | field event_id)
+  TARGETS=$(q "select string_agg(endpoint_id::text, ',') from deliveries where event_id='$EVA'")
+  DA=$(q "select id from deliveries where event_id='$EVA' limit 1")
+  wait_delivered "$DA"
+  force_dead "$DA"
+
+  SEES=$( { as "$KEY_B" GET /endpoints; as "$KEY_B" GET /deliveries; as "$KEY_B" GET /dead-letters; } \
+    | grep -c -e "$EP_A" -e "$DA" || true)
+  DENIED="$(as "$KEY_B" GET "/endpoints/$EP_A" | tail -n1) $(as "$KEY_B" PATCH "/endpoints/$EP_A" '{"active":false}' | tail -n1)"
+  DENIED="$DENIED $(as "$KEY_B" DELETE "/endpoints/$EP_A" | tail -n1) $(as "$KEY_B" GET "/deliveries/$DA/attempts" | tail -n1)"
+  DENIED="$DENIED $(as "$KEY_B" POST "/deliveries/$DA/replay" | tail -n1)"
+  BULK_B=$(as "$KEY_B" POST /dead-letters/replay "{\"endpoint_id\":\"$EP_A\"}" | sed '$d')
+  OWN=$(as "$KEY_A" GET /dead-letters | grep -c "$DA" || true)
+  as "$KEY_A" POST "/deliveries/$DA/replay" >/dev/null
+
+  as "$KEY_A" PATCH "/endpoints/$EP_A" '{"active":false}' >/dev/null
+  as "$KEY_B" PATCH "/endpoints/$EP_B" '{"active":false}' >/dev/null
+  api DELETE "/keys/$KEYID_A" >/dev/null
+  api DELETE "/keys/$KEYID_B" >/dev/null
+
+  echo "a_targets=${TARGETS} ep_a=${EP_A} b_sees=${SEES} b_denied=[${DENIED}] b_bulk=${BULK_B} a_sees=${OWN}"
+  [[ -n "$EVA" && -n "$EVB" && "$EVA" != "$EVB" && "$TARGETS" == "$EP_A" && "$SEES" == "0" && "$DENIED" == "404 404 404 404 404" \
+     && "$BULK_B" == *'"replayed":0'* && "$OWN" == "1" ]] && pass "tenant isolation" || fail "tenant isolation"
 fi
 
 echo ""

@@ -80,6 +80,8 @@ You should see `verified=true`. That only appears when the receiver's `RECEIVER_
 | GET | `/dead-letters` | Deliveries that exhausted all retry attempts |
 | POST | `/deliveries/:id/replay` | Requeue a dead delivery with the same `webhook-id` |
 | POST | `/dead-letters/replay` | Requeue dead deliveries in bulk; optional `endpoint_id`, `since` |
+| POST | `/tenants` | Create a tenant (admin only) |
+| GET | `/tenants` | List tenants (admin only) |
 | POST | `/keys` | Issue an API key; the key is shown once (admin only) |
 | GET | `/keys` | List keys by name and prefix (admin only) |
 | DELETE | `/keys/:id` | Revoke a key (admin only) |
@@ -98,6 +100,12 @@ Headers:
 Body: `{"type":"<string>","data":{...}}`
 
 Response 202: `{"event_id":"<uuid>","deliveries":<n>}`
+
+## Tenancy
+
+Every issued key belongs to one tenant and only sees that tenant's endpoints, events, deliveries and dead letters. Create a tenant with `POST /tenants`, then a key with `POST /keys` `{"name":"…","tenant_id":"…"}`. The admin key, demo key and old data use the `default` tenant.
+
+Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-level security. That is visible in the code and needs no per-request transaction, but a new query that forgets the filter would leak; check 10 is the guard. `/metrics` is global counts only.
 
 ## Schema
 
@@ -123,7 +131,7 @@ Response 202: `{"event_id":"<uuid>","deliveries":<n>}`
 bash scripts/proof.sh
 ```
 
-Runs nine checks automatically:
+Runs ten checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -134,6 +142,7 @@ Runs nine checks automatically:
 7. **Delivery log** — pages through `GET /deliveries` two rows at a time; asserts no duplicates and no gaps
 8. **Replay** — replays a dead delivery, singly and in bulk; asserts the receiver gets the same `webhook-id` again
 9. **API keys** — an issued key works, a revoked one gets 401, others keep working, no plaintext is listed or stored (needs `API_KEY`)
+10. **Tenant isolation** — one tenant's event never reaches another's endpoint, and another tenant's key sees and changes nothing (needs `API_KEY`)
 
 ## Load test
 
