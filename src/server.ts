@@ -1,3 +1,4 @@
+import { randomBytes } from 'crypto';
 import Fastify from 'fastify';
 import { pool } from './db.js';
 import { requireAdmin, requireOperator, requireKey, newKey, hashKey, DEFAULT_TENANT } from './auth.js';
@@ -27,7 +28,12 @@ app.post('/endpoints', { preHandler: requireOperator }, async (req, reply) => {
   );
   if (parseInt(active[0].count) >= 5) return reply.code(409).send({ error: 'endpoint_limit_reached' });
   const { rows } = await pool.query(
-    `insert into endpoints (url, secret, tenant_id) values ($1, $2, $3) returning id, url, active`,
+    `with ep as (
+       insert into endpoints (url, secret, tenant_id) values ($1, $2, $3) returning id, url, active
+     ), s as (
+       insert into endpoint_secrets (endpoint_id, secret) select id, $2 from ep
+     )
+     select * from ep`,
     [url, secret, req.tenantId]
   );
   return reply.code(201).send(rows[0]);
@@ -87,7 +93,36 @@ app.patch('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) 
     [id, url ?? null, secret ?? null, active ?? null, req.tenantId]
   );
   if (!rows.length) return reply.code(404).send({ error: 'not_found' });
+  if (secret !== undefined) {
+    await pool.query(
+      `with old as (
+         update endpoint_secrets set retired_at = now()
+         where endpoint_id = $1 and (retired_at is null or retired_at > now())
+       )
+       insert into endpoint_secrets (endpoint_id, secret) values ($1, $2)`,
+      [id, secret]
+    );
+  }
   return rows[0];
+});
+
+app.post('/endpoints/:id/rotate-secret', { preHandler: requireOperator }, async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
+  const secret = 'whsec_' + randomBytes(32).toString('base64');
+  // one statement: the old secret never retires without the new one existing
+  const { rowCount } = await pool.query(
+    `with ep as (
+       update endpoints set secret = $3 where id = $1 and tenant_id = $2 returning id
+     ), old as (
+       update endpoint_secrets set retired_at = now() + interval '24 hours'
+       where endpoint_id in (select id from ep) and retired_at is null
+     )
+     insert into endpoint_secrets (endpoint_id, secret) select id, $3 from ep`,
+    [id, req.tenantId, secret]
+  );
+  if (!rowCount) return reply.code(404).send({ error: 'not_found' });
+  return reply.code(201).send({ secret }); // the only time it is shown
 });
 
 app.delete('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) => {

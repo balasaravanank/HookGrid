@@ -49,7 +49,10 @@ async function claim() {
 async function sendDelivery(delivery: any) {
   // fetch event + endpoint data (including secret for signing)
   const { rows } = await pool.query(
-    `select e.type, e.payload, ep.url, ep.secret
+    `select e.type, e.payload, ep.url, ep.secret,
+            array(select s.secret from endpoint_secrets s
+                  where s.endpoint_id = ep.id and (s.retired_at is null or s.retired_at > now())
+                  order by s.id) as secrets
      from events e join endpoints ep on ep.id = $2
      where e.id = $1`,
     [delivery.event_id, delivery.endpoint_id]
@@ -64,11 +67,14 @@ async function sendDelivery(delivery: any) {
     return;
   }
 
-  const { type, payload, url, secret } = rows[0];
+  const { type, payload, url, secret, secrets } = rows[0];
   // serialize once — sign this exact string, send this exact string
   const rawBody = JSON.stringify({ event_id: delivery.event_id, type, data: payload });
   const timestamp = Math.floor(Date.now() / 1000);
-  const signature = sign(delivery.id, timestamp, rawBody, secret);
+  // one signature per live secret, oldest first
+  const signature = (secrets.length ? secrets : [secret])
+    .map((k: string) => sign(delivery.id, timestamp, rawBody, k))
+    .join(' ');
 
   const start = Date.now();
   let statusCode: number | null = null;

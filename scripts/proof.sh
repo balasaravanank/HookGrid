@@ -349,6 +349,46 @@ else
      && "$BULK_B" == *'"replayed":0'* && "$OWN" == "1" ]] && pass "tenant isolation" || fail "tenant isolation"
 fi
 
+echo "=== Check 11: secret rotation ==="
+if [[ -z "$API_KEY" ]]; then
+  echo "SKIP secret rotation (API_KEY unset, auth is off)"
+else
+  # own tenant, so changing the receiver's secret cannot fail other endpoints' deliveries
+  TID=$(api POST /tenants "{\"name\":\"proof-rotate-${RUN}\"}" | field id)
+  K=$(api POST /keys "{\"name\":\"proof-rotate-${RUN}\",\"tenant_id\":\"$TID\"}")
+  KR=$(echo "$K" | field key); KRID=$(echo "$K" | field id)
+  EPR=$(as "$KR" POST /endpoints "{\"url\":\"http://receiver:9090/sink\",\"secret\":\"$ENDPOINT_SECRET\"}" | field id)
+
+  # outcome LABEL SECRET -> final status of one delivery while the receiver only knows SECRET
+  outcome() {
+    control "{\"secret\":\"$2\"}"
+    local ev st=""
+    ev=$(as "$KR" POST /events '{"type":"proof_rotate","data":{}}' "proof-rotate-$1-${RUN}" | field event_id)
+    for i in $(seq 1 12); do
+      st=$(q "select status from deliveries where event_id='$ev'")
+      [[ "$st" == "delivered" || "$st" == "dead" ]] && break
+      sleep 2
+    done
+    echo "$st"
+  }
+
+  NEW=$(as "$KR" POST "/endpoints/$EPR/rotate-secret" | field secret)
+  NEW_OK=$(outcome new "$NEW")
+  OLD_OVERLAP=$(outcome overlap "$ENDPOINT_SECRET")
+  q "update endpoint_secrets set retired_at=now()-interval '1 second' where endpoint_id='$EPR' and retired_at is not null" >/dev/null
+  OLD_AFTER=$(outcome retired "$ENDPOINT_SECRET")
+  NEW_AFTER=$(outcome after "$NEW")
+  control '{"secret":""}'
+  LEAKS=$( { as "$KR" GET /endpoints; as "$KR" GET "/endpoints/$EPR"; } | grep -c -e "whsec_" || true)
+
+  as "$KR" PATCH "/endpoints/$EPR" '{"active":false}' >/dev/null
+  api DELETE "/keys/$KRID" >/dev/null
+
+  echo "new=${NEW_OK} old_in_overlap=${OLD_OVERLAP} old_after=${OLD_AFTER} new_after=${NEW_AFTER} leaks=${LEAKS}"
+  [[ "$NEW" == whsec_* && "$NEW_OK $OLD_OVERLAP $OLD_AFTER $NEW_AFTER" == "delivered delivered dead delivered" && "$LEAKS" == "0" ]] \
+    && pass "secret rotation" || fail "secret rotation"
+fi
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

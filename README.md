@@ -73,6 +73,7 @@ You should see `verified=true`. That only appears when the receiver's `RECEIVER_
 | GET | `/endpoints` | List endpoints — secret is never returned |
 | GET | `/endpoints/:id` | One endpoint with delivery counts by status and last delivery time |
 | PATCH | `/endpoints/:id` | Change `url`, `secret` or `active`; `active:false` pauses new deliveries |
+| POST | `/endpoints/:id/rotate-secret` | New signing secret, shown once; the old one stays valid for 24 hours |
 | DELETE | `/endpoints/:id` | Delete an endpoint that never had a delivery, otherwise 409 |
 | POST | `/events` | Ingest an event and schedule deliveries |
 | GET | `/deliveries` | Delivery log, newest first; filters `status`, `endpoint_id`, `event_id`, `since`, `limit`; pass `next_cursor` back as `cursor` |
@@ -107,6 +108,12 @@ Every issued key belongs to one tenant and only sees that tenant's endpoints, ev
 
 Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-level security. That is visible in the code and needs no per-request transaction, but a new query that forgets the filter would leak; check 10 is the guard. `/metrics` is global counts only.
 
+## Secret rotation
+
+`webhook-signature` is a space-separated list of `v1,<base64>` signatures, oldest first: one per live secret. After `rotate-secret` it holds two for 24 hours, so a receiver must accept a match against **any** of them. A receiver that reads only the first keeps working until the old secret expires, then breaks. An endpoint that was never rotated sends one signature.
+
+`PATCH` with `secret` replaces it immediately, with no overlap.
+
 ## Schema
 
 | Table | Purpose |
@@ -131,7 +138,7 @@ Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-lev
 bash scripts/proof.sh
 ```
 
-Runs ten checks automatically:
+Runs eleven checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -143,6 +150,7 @@ Runs ten checks automatically:
 8. **Replay** — replays a dead delivery, singly and in bulk; asserts the receiver gets the same `webhook-id` again
 9. **API keys** — an issued key works, a revoked one gets 401, others keep working, no plaintext is listed or stored (needs `API_KEY`)
 10. **Tenant isolation** — one tenant's event never reaches another's endpoint, and another tenant's key sees and changes nothing (needs `API_KEY`)
+11. **Secret rotation** — the new secret verifies, the old one verifies only until it expires (needs `API_KEY`)
 
 ## Load test
 
