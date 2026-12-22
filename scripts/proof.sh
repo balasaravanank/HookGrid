@@ -428,6 +428,16 @@ else
   echo "SKIP unit tests (no npm or node_modules on this machine; CI runs them)"
 fi
 
+echo "=== Check 14: metrics ==="
+# metric NAME -> its value from /metrics
+metric() { curl -sf "$API/metrics" | awk -v n="$1" '$1==n{print $2}'; }
+EV_BEFORE=$(metric hookgrid_events_total)
+for i in 1 2 3; do post_event "proof-metrics-$i-${RUN}"; done
+EV_AFTER=$(metric hookgrid_events_total)
+AGE=$(metric hookgrid_oldest_pending_seconds)
+echo "events_before=${EV_BEFORE} events_after=${EV_AFTER} oldest_pending_seconds=${AGE}"
+[[ $((EV_AFTER - EV_BEFORE)) -ge 3 && "$AGE" =~ ^[0-9]+(\.[0-9]+)?$ ]] && pass "metrics" || fail "metrics"
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

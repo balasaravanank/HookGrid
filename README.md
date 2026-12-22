@@ -86,7 +86,7 @@ You should see `verified=true`. That only appears when the receiver's `RECEIVER_
 | POST | `/keys` | Issue an API key; the key is shown once (admin only) |
 | GET | `/keys` | List keys by name and prefix (admin only) |
 | DELETE | `/keys/:id` | Revoke a key (admin only) |
-| GET | `/metrics` | Prometheus text: delivery counts by status, total events |
+| GET | `/metrics` | Prometheus text: events, outcomes, queue depth and age, attempt durations |
 
 ### Authentication
 
@@ -118,6 +118,10 @@ Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-lev
 
 `PATCH /endpoints/:id` with `{"rate_limit_per_sec":2}` spaces deliveries to that endpoint; `0` (default) is unlimited. A delivery that has to wait goes back to `pending` and **does not count as an attempt**. The limiter lives in the worker process, so running two workers would double the rate. A `429` from the receiver is retried like any temporary failure.
 
+## Metrics
+
+`GET /metrics` is computed from Postgres at scrape time. The number to watch is `hookgrid_oldest_pending_seconds`: it stays near zero while the worker keeps up and climbs steadily if the worker dies, even though `/health` still answers 200. The counters can go down when a dead delivery is replayed or old rows are deleted.
+
 ## Schema
 
 | Table | Purpose |
@@ -142,7 +146,7 @@ Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-lev
 bash scripts/proof.sh
 ```
 
-Runs thirteen checks automatically:
+Runs fourteen checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -157,6 +161,7 @@ Runs thirteen checks automatically:
 11. **Secret rotation** — the new secret verifies, the old one verifies only until it expires (needs `API_KEY`)
 12. **Rate limit** — 20 events to an endpoint limited to 2 per second: never more than 3 in a second, all delivered on their first attempt (needs `API_KEY`)
 13. **Unit tests** — runs `npm test`
+14. **Metrics** — the event counter rises and the queue age is a number
 
 ## Unit tests
 

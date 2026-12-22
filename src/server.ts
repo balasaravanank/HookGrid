@@ -4,6 +4,7 @@ import { pool } from './db.js';
 import { requireAdmin, requireOperator, requireKey, newKey, hashKey, DEFAULT_TENANT } from './auth.js';
 import { assertPublicUrl } from './url-guard.js';
 import { rateLimit } from './ratelimit.js';
+import { metrics } from './metrics.js';
 
 // trustProxy: req.ip becomes the real caller IP via cloudflared X-Forwarded-For
 // safe only while port is published on 127.0.0.1; if ever bound to 0.0.0.0 this header is spoofable
@@ -388,20 +389,8 @@ app.delete('/keys/:id', { preHandler: requireAdmin }, async (req, reply) => {
 });
 
 app.get('/metrics', async (_req, reply) => {
-  const [del, ev] = await Promise.all([
-    pool.query(`select status, count(*) as n from deliveries group by status`),
-    pool.query(`select count(*) from events`),
-  ]);
-  const lines = [
-    '# HELP hookgrid_deliveries_total Deliveries by status',
-    '# TYPE hookgrid_deliveries_total gauge',
-    ...del.rows.map((r: any) => `hookgrid_deliveries_total{status="${r.status}"} ${r.n}`),
-    '# HELP hookgrid_events_total Total events ingested',
-    '# TYPE hookgrid_events_total counter',
-    `hookgrid_events_total ${ev.rows[0].count}`,
-  ];
   reply.type('text/plain; version=0.0.4');
-  return lines.join('\n') + '\n';
+  return metrics(pool);
 });
 
 app.listen({ port: 8080, host: '::' });
