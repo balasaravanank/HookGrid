@@ -134,6 +134,26 @@ Three things matter: **the API answers**, **the queue drains**, and **the disk h
 
 A script on the box cannot report that the box is down, so also point a free external uptime service at `https://hookgrid.baladev.me/health` (5 minute interval). Check disk space with `df -h /var`.
 
+## Backups
+
+`scripts/backup.sh` writes a dump to `~/hookgrid-backups/`. Dumps are kept for 7 days, plus the first of each week for 4 weeks. `scripts/retention.sh` deletes **delivered** rows (and their attempts) older than 30 days; dead rows are kept. `scripts/restore-drill.sh` restores the newest dump into a scratch database and compares row counts.
+
+```
+30 2 * * * /usr/bin/env bash $HOME/hookgrid/scripts/backup.sh >>$HOME/hookgrid/backup.log 2>&1
+15 3 * * * /usr/bin/env bash $HOME/hookgrid/scripts/retention.sh >>$HOME/hookgrid/backup.log 2>&1
+0 4 * * 0 /usr/bin/env bash $HOME/hookgrid/scripts/restore-drill.sh >>$HOME/hookgrid/backup.log 2>&1
+```
+
+To restore for real (this replaces the live data), from `~/hookgrid`:
+
+```bash
+docker compose stop api worker
+docker compose exec -T db pg_restore -U hookgrid -d hookgrid --clean --if-exists < ~/hookgrid-backups/<file>.dump
+docker compose start api worker
+```
+
+The dumps sit on the same disk as the database: copy them elsewhere to survive a disk failure.
+
 ## Schema
 
 | Table | Purpose |
@@ -158,7 +178,7 @@ A script on the box cannot report that the box is down, so also point a free ext
 bash scripts/proof.sh
 ```
 
-Runs fifteen checks automatically:
+Runs sixteen checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -175,6 +195,7 @@ Runs fifteen checks automatically:
 13. **Unit tests** — runs `npm test`
 14. **Metrics** — the event counter rises and the queue age is a number
 15. **Alert** — with the worker stopped, `watch.sh` alerts; restarting it drains the queue
+16. **Backup** — takes a dump, restores it into a scratch database, and the counts match
 
 ## Unit tests
 

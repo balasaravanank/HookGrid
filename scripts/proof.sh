@@ -453,6 +453,18 @@ rm -f "$ALERTS"
 echo "watch_exit=${WATCH} alert_lines=${LINES} drained=${DRAIN}"
 [[ $WATCH -ne 0 && $LINES -ge 1 && $DRAIN == yes ]] && pass "alert" || fail "alert"
 
+echo "=== Check 16: backup and restore ==="
+DUMPS=$(mktemp -d)
+BACKUP_DIR="$DUMPS" bash scripts/backup.sh
+SIZE=$(cat "$DUMPS"/hookgrid-*.dump 2>/dev/null | wc -c | tr -d ' ')
+BACKUP_DIR="$DUMPS" bash scripts/restore-drill.sh
+DRILL_EXIT=$?
+bash scripts/retention.sh
+RETENTION_EXIT=$?
+rm -rf "$DUMPS"
+echo "dump_bytes=${SIZE} drill_exit=${DRILL_EXIT} retention_exit=${RETENTION_EXIT}"
+[[ ${SIZE:-0} -gt 1024 && $DRILL_EXIT -eq 0 && $RETENTION_EXIT -eq 0 ]] && pass "backup" || fail "backup"
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"
