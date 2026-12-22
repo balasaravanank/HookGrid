@@ -14,7 +14,7 @@ async function post(i: number) {
 }
 
 async function deliveredCount(): Promise<number> {
-  const text = await fetch(`${API}/metrics`).then(r => r.text());
+  const text = await fetch(`${API}/metrics`, { headers: { authorization: `Bearer ${process.env.API_KEY ?? ''}` } }).then(r => r.text());
   const m = text.match(/hookgrid_deliveries_total\{status="delivered"\} (\d+)/);
   return m ? parseInt(m[1]) : 0;
 }

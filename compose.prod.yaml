@@ -3,8 +3,8 @@ services:
     ports: !override
       - "127.0.0.1:8790:8080"
     environment:
-      API_KEY: ${API_KEY}
-      DEMO_KEY: ${DEMO_KEY}
+      API_KEY: ${API_KEY:?set API_KEY in .env} # empty would turn auth off
+      DEMO_KEY: ${DEMO_KEY:-}
       INTERNAL_ENDPOINT: http://receiver:9090/sink
 
   web:
@@ -16,7 +16,7 @@ services:
   receiver:
     ports: !reset []
     environment:
-      RECEIVER_SECRET: ${RECEIVER_SECRET}
+      RECEIVER_SECRET: ${RECEIVER_SECRET:?set RECEIVER_SECRET in .env}
 
   worker:
     environment:

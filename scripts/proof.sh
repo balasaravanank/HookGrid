@@ -294,6 +294,11 @@ else
   LEAKS=$(api GET /keys | grep -c -e "$KA" -e "$KB" || true)
   STORED=$(q "select count(*) from api_keys where key_hash in ('$KA','$KB') or prefix in ('$KA','$KB')")
   api DELETE "/keys/$IDB" >/dev/null
+  if [[ -n "${DEMO_KEY:-}" ]]; then
+    DEMO="$(code "$DEMO_KEY" GET /endpoints) $(code "$DEMO_KEY" GET /metrics) $(code "$DEMO_KEY" POST /events '{"type":"proof_demo","data":{}}')"
+    echo "demo_read/demo_metrics/demo_send=${DEMO}"
+    [[ "$DEMO" == "401 401 202" ]] || fail "demo key"
+  fi
 
   echo "read=${READ} send=${SEND} manage=${MANAGE} revoked=${AFTER} other=${OTHER} leaks=${LEAKS} stored_plain=${STORED}"
   [[ -n "$KA" && "$READ $SEND $MANAGE $AFTER $OTHER" == "200 202 401 401 200" && "$LEAKS" == "0" && "$STORED" == "0" ]] \
@@ -430,13 +435,16 @@ fi
 
 echo "=== Check 14: metrics ==="
 # metric NAME -> its value from /metrics
-metric() { curl -sf "$API/metrics" | awk -v n="$1" '$1==n{print $2}'; }
+metric() { curl -sf ${AUTH_ARGS[@]+"${AUTH_ARGS[@]}"} "$API/metrics" | awk -v n="$1" '$1==n{print $2}'; }
 EV_BEFORE=$(metric hookgrid_events_total)
 for i in 1 2 3; do post_event "proof-metrics-$i-${RUN}"; done
 EV_AFTER=$(metric hookgrid_events_total)
 AGE=$(metric hookgrid_oldest_pending_seconds)
 echo "events_before=${EV_BEFORE} events_after=${EV_AFTER} oldest_pending_seconds=${AGE}"
-[[ $((EV_AFTER - EV_BEFORE)) -ge 3 && "$AGE" =~ ^[0-9]+(\.[0-9]+)?$ ]] && pass "metrics" || fail "metrics"
+ANON_M=$(curl -s -o /dev/null -w '%{http_code}' "$API/metrics")
+WANT_M=$([[ -n "$API_KEY" ]] && echo 401 || echo 200)
+echo "metrics_without_key=${ANON_M}"
+[[ $((EV_AFTER - EV_BEFORE)) -ge 3 && "$AGE" =~ ^[0-9]+(\.[0-9]+)?$ && "$ANON_M" == "$WANT_M" ]] && pass "metrics" || fail "metrics"
 
 echo "=== Check 15: dead-worker alert ==="
 ALERTS=$(mktemp)
@@ -455,15 +463,21 @@ echo "watch_exit=${WATCH} alert_lines=${LINES} drained=${DRAIN}"
 
 echo "=== Check 16: backup and restore ==="
 DUMPS=$(mktemp -d)
-BACKUP_DIR="$DUMPS" bash scripts/backup.sh
+mkdir "$DUMPS/copy"
+BACKUP_DIR="$DUMPS" BACKUP_COPY_TO="$DUMPS/copy/" bash scripts/backup.sh
+COPIES=$(ls "$DUMPS/copy" | wc -l | tr -d ' ')
 SIZE=$(cat "$DUMPS"/hookgrid-*.dump 2>/dev/null | wc -c | tr -d ' ')
 BACKUP_DIR="$DUMPS" bash scripts/restore-drill.sh
 DRILL_EXIT=$?
+# two month-old events: one with nothing left, one whose delivery is dead
+q "insert into events (idempotency_key,type,payload,created_at,tenant_id) select k,'old','{}',now()-interval '40 days',tenant_id from (select tenant_id from endpoints limit 1) t, unnest(array['proof-old-${RUN}','proof-olddead-${RUN}']) k" >/dev/null
+q "insert into deliveries (event_id,endpoint_id,status) select e.id,(select id from endpoints p where p.tenant_id=e.tenant_id limit 1),'dead' from events e where e.idempotency_key='proof-olddead-${RUN}'" >/dev/null
 bash scripts/retention.sh
 RETENTION_EXIT=$?
+OLD=$(q "select string_agg(split_part(idempotency_key,'-',2),',') from events where idempotency_key in ('proof-old-${RUN}','proof-olddead-${RUN}')")
 rm -rf "$DUMPS"
-echo "dump_bytes=${SIZE} drill_exit=${DRILL_EXIT} retention_exit=${RETENTION_EXIT}"
-[[ ${SIZE:-0} -gt 1024 && $DRILL_EXIT -eq 0 && $RETENTION_EXIT -eq 0 ]] && pass "backup" || fail "backup"
+echo "dump_bytes=${SIZE} drill_exit=${DRILL_EXIT} retention_exit=${RETENTION_EXIT} copies=${COPIES} old_events_left=${OLD}"
+[[ ${SIZE:-0} -gt 1024 && $DRILL_EXIT -eq 0 && $RETENTION_EXIT -eq 0 && "$COPIES" == "1" && "$OLD" == "olddead" ]] && pass "backup" || fail "backup"
 
 echo "=== Check 17: graceful shutdown and deploy ==="
 # start_slow KEY -> posts an event and returns its delivery id once the POST is under way
@@ -489,7 +503,9 @@ docker compose $COMPOSE_ARGS start worker >/dev/null 2>&1
 
 # and a deploy mid-POST must produce exactly one delivery
 D2=$(start_slow "proof-deploy-${RUN}")
-API="$API" bash scripts/deploy.sh >/dev/null 2>&1
+DEV_ONLY=()
+[[ -z "${COMPOSE_FILE:-}" ]] && ! grep -qs '^COMPOSE_FILE=' .env && DEV_ONLY=(COMPOSE_FILE=compose.yaml)
+env ${DEV_ONLY[@]+"${DEV_ONLY[@]}"} API="$API" bash scripts/deploy.sh >/dev/null 2>&1
 DEPLOY=$?
 control '{"slow_ms":0}'
 wait_delivered "$D2"

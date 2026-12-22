@@ -24,7 +24,9 @@ alert() {
   exit 1
 }
 
-METRICS=$(curl -sf -m 10 "$API/metrics") || alert "API not answering at $API"
+KEY=${API_KEY:-$(env_value API_KEY)}
+# header on stdin so the key never shows up in the process list
+METRICS=$(curl -sf -m 10 -K - "$API/metrics" <<<"header = \"authorization: Bearer $KEY\"") || alert "API not answering at $API"
 AGE=$(awk '$1=="hookgrid_oldest_pending_seconds"{print $2}' <<<"$METRICS")
 DEPTH=$(awk '$1=="hookgrid_queue_depth{status=\"pending\"}"{print $2}' <<<"$METRICS")
 [[ -n "$AGE" && -n "$DEPTH" ]] || alert "metrics are missing the queue gauges"

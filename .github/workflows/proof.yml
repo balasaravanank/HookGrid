@@ -7,6 +7,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       API_KEY: ci-only-throwaway-admin-key # not a secret: lets the proof run with auth on
+      DEMO_KEY: ci-only-throwaway-demo-key
       DATABASE_URL: postgres://test:test@localhost:5433/test # unit tests only
     services:
       testdb:

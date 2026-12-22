@@ -30,6 +30,7 @@ services:
     environment:
       DATABASE_URL: postgres://hookgrid:hookgrid@db:5432/hookgrid
       API_KEY: ${API_KEY:-}
+      DEMO_KEY: ${DEMO_KEY:-}
     ports:
       - "8080:8080"
     depends_on:

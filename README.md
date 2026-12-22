@@ -90,7 +90,7 @@ You should see `verified=true`. That only appears when the receiver's `RECEIVER_
 
 ### Authentication
 
-Send `Authorization: Bearer <key>`. The `API_KEY` environment variable is the admin key and the only one that can manage `/keys`. Issued keys (`hg_live_…`) work on every other route and are stored only as a SHA-256 hash. With `API_KEY` unset, auth is off (local development). `/health` and `/metrics` are always open.
+Send `Authorization: Bearer <key>`. The `API_KEY` environment variable is the admin key and the only one that can manage `/keys`. Issued keys (`hg_live_…`) work on every other route and are stored only as a SHA-256 hash. With `API_KEY` unset, auth is off (local development). `DEMO_KEY`, if set, can only `POST /events` into the default project. `/health` is always open; `/metrics` needs the admin key.
 
 ### POST /events
 
@@ -136,7 +136,7 @@ A script on the box cannot report that the box is down, so also point a free ext
 
 ## Backups
 
-`scripts/backup.sh` writes a dump to `~/hookgrid-backups/`. Dumps are kept for 7 days, plus the first of each week for 4 weeks. `scripts/retention.sh` deletes **delivered** rows (and their attempts) older than 30 days; dead rows are kept. `scripts/restore-drill.sh` restores the newest dump into a scratch database and compares row counts.
+`scripts/backup.sh` writes a dump to `~/hookgrid-backups/`. Dumps are kept for 7 days, plus the first of each week for 4 weeks. `scripts/retention.sh` deletes **delivered** rows (and their attempts) older than 30 days, then events with no deliveries left, so an idempotency key is remembered for 30 days. Dead rows are kept. `scripts/restore-drill.sh` restores the newest dump into a scratch database and compares row counts.
 
 ```
 30 2 * * * /usr/bin/env bash $HOME/hookgrid/scripts/backup.sh >>$HOME/hookgrid/backup.log 2>&1
@@ -152,9 +152,21 @@ docker compose exec -T db pg_restore -U hookgrid -d hookgrid --clean --if-exists
 docker compose start api worker
 ```
 
-The dumps sit on the same disk as the database: copy them elsewhere to survive a disk failure.
+A dump on the same disk as the database does not survive that disk: set `BACKUP_COPY_TO` in `.env` to an `scp` destination (or a directory on another drive) and every dump is copied there.
 
 ## Deploying
+
+On a new server:
+
+```bash
+git clone <this repo> ~/hookgrid && cd ~/hookgrid
+cp .env.example .env    # fill in API_KEY and RECEIVER_SECRET
+bash scripts/deploy.sh
+```
+
+Then restore a dump if you have one (see Backups), point the tunnel's public hostnames at `http://localhost:8790` (API) and `http://localhost:8791` (web app), add the cron lines above and create the first admin (see Accounts). The `.env` values and the tunnel setup are not in this repository; keep a copy of `.env` somewhere safe.
+
+To update:
 
 ```bash
 git pull && bash scripts/deploy.sh
@@ -303,7 +315,8 @@ The per-attempt p50 of 3 ms is the HTTP round-trip to the local receiver. The en
 
 ## Limitations
 
-- **No auth** — every route is open; single-tenant by deployment, not by design
+- **One machine** — one API, one worker and one database; if the box is down, HookGrid is down
+- **Isolation is in the queries** — `WHERE tenant_id`, not Postgres row-level security
 - **At-least-once** — a worker crash after the receiver responds but before the status commit causes a duplicate POST; the receiver should deduplicate on `webhook-id`
 - **No ordered delivery** — two events to the same endpoint can arrive in either order; a retry can arrive after a later event
 - **Plain HTTP** — traffic is unencrypted on the Docker network; no TLS

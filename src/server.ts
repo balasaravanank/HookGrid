@@ -395,7 +395,7 @@ app.delete('/keys/:id', { preHandler: requireKeyManager }, async (req, reply) =>
   return reply.code(204).send();
 });
 
-app.get('/metrics', async (_req, reply) => {
+app.get('/metrics', { preHandler: requireAdmin }, async (_req, reply) => {
   reply.type('text/plain; version=0.0.4');
   return metrics(pool);
 });

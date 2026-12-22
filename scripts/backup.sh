@@ -28,4 +28,13 @@ for f in "$BACKUP_DIR"/hookgrid-*.dump; do # oldest first: the names sort by dat
   if (( age > 7 )) && ! { [[ $first == yes ]] && (( age <= 28 )); }; then rm -f "$f"; fi
 done
 
+# a dump on the same disk as the database does not survive that disk
+env_value() { [[ -f .env ]] && sed -n "s/^$1=//p" .env | tail -n1 | tr -d '\r'; }
+COPY_TO=${BACKUP_COPY_TO-$(env_value BACKUP_COPY_TO)}
+# shortcut: old copies are never pruned at the destination; prune there if it fills up
+if [[ -n "$COPY_TO" ]] && ! scp -q -o BatchMode=yes "$FILE" "$COPY_TO"; then
+  echo "$(date -u +%FT%TZ) backup copy FAILED (the local dump is kept)" >&2
+  exit 1
+fi
+
 echo "$(date -u +%FT%TZ) backup ok $FILE $(wc -c <"$FILE") bytes"
