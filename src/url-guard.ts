@@ -1,7 +1,7 @@
 import { lookup } from 'dns/promises';
 import { isIPv4, isIPv6 } from 'net';
 
-const INTERNAL_ENDPOINT = process.env.INTERNAL_ENDPOINT ?? 'http://receiver:9090/sink';
+export const INTERNAL_ENDPOINT = process.env.INTERNAL_ENDPOINT ?? 'http://receiver:9090/sink';
 
 const BLOCKED_HOSTS = new Set([
   'localhost', 'db', 'receiver', 'host.docker.internal', 'gateway.docker.internal',
@@ -36,7 +36,7 @@ function isPrivateV4(ip: string): boolean {
 
 function isPrivateV6(ip: string): boolean {
   const l = ip.toLowerCase();
-  if (l === '::1') return true;
+  if (l === '::1' || l === '::') return true;
   if (/^f[cd]/i.test(l)) return true;   // fc00::/7
   if (/^fe[89ab]/i.test(l)) return true; // fe80::/10
   return false;
@@ -56,7 +56,7 @@ function unwrapMapped(ip: string): string | null {
   return null;
 }
 
-function checkAddr(addr: string): void {
+export function checkAddr(addr: string): void {
   const v4 = unwrapMapped(addr);
   if (v4 !== null) { if (isPrivateV4(v4)) throw new Error('endpoint_url_not_allowed'); return; }
   if (isIPv4(addr) && isPrivateV4(addr)) throw new Error('endpoint_url_not_allowed');

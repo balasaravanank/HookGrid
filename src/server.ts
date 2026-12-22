@@ -1,14 +1,17 @@
 import { randomBytes } from 'crypto';
 import Fastify from 'fastify';
 import { pool } from './db.js';
-import { requireAdmin, requireOperator, requireKey, newKey, hashKey, DEFAULT_TENANT } from './auth.js';
+import { requireAdmin, requireKeyManager, requireOperator, requireKey, newKey, hashKey, DEFAULT_TENANT } from './auth.js';
 import { assertPublicUrl } from './url-guard.js';
 import { rateLimit } from './ratelimit.js';
 import { metrics } from './metrics.js';
+import { userRoutes } from './users.js';
 
 // trustProxy: req.ip becomes the real caller IP via cloudflared X-Forwarded-For
 // safe only while port is published on 127.0.0.1; if ever bound to 0.0.0.0 this header is spoofable
 const app = Fastify({ trustProxy: true });
+
+userRoutes(app);
 
 app.get('/health',async(_req,reply) => {
   try{
@@ -355,8 +358,10 @@ app.get('/tenants', { preHandler: requireAdmin }, async () => {
   return rows;
 });
 
-app.post('/keys', { preHandler: requireAdmin }, async (req, reply) => {
-  const { name, tenant_id = DEFAULT_TENANT } = (req.body ?? {}) as any;
+app.post('/keys', { preHandler: requireKeyManager }, async (req, reply) => {
+  const body = (req.body ?? {}) as any;
+  const name = body.name;
+  const tenant_id = req.isOperator ? body.tenant_id ?? DEFAULT_TENANT : req.tenantId;
   if (typeof name !== 'string' || !name || name.length > 100)
     return reply.code(400).send({ error: 'name required' });
   const tenant = typeof tenant_id === 'string' && UUID.test(tenant_id)
@@ -371,18 +376,20 @@ app.post('/keys', { preHandler: requireAdmin }, async (req, reply) => {
   return reply.code(201).send({ ...rows[0], key }); // the only time the key is shown
 });
 
-app.get('/keys', { preHandler: requireAdmin }, async () => {
+app.get('/keys', { preHandler: requireKeyManager }, async req => {
   const { rows } = await pool.query(
-    `select id, tenant_id, name, prefix, created_at, last_used_at, revoked_at from api_keys order by created_at`
+    `select id, tenant_id, name, prefix, created_at, last_used_at, revoked_at from api_keys where $1::boolean or tenant_id = $2 order by created_at`,
+    [!!req.isOperator, req.tenantId]
   );
   return rows;
 });
 
-app.delete('/keys/:id', { preHandler: requireAdmin }, async (req, reply) => {
+app.delete('/keys/:id', { preHandler: requireKeyManager }, async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
   const { rowCount } = await pool.query(
-    `update api_keys set revoked_at = coalesce(revoked_at, now()) where id = $1`, [id]
+    `update api_keys set revoked_at = coalesce(revoked_at, now()) where id = $1 and ($2::boolean or tenant_id = $3)`,
+    [id, !!req.isOperator, req.tenantId]
   );
   if (!rowCount) return reply.code(404).send({ error: 'not_found' });
   return reply.code(204).send();

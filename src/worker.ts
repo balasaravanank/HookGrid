@@ -1,6 +1,7 @@
 import pg from 'pg';
 import { sign, backoffMs, isPermanent, isDead } from './delivery.js';
 import { claim } from './claim.js';
+import { safePost } from './safe-post.js';
 import { assertPublicUrl } from './url-guard.js';
 
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
@@ -62,20 +63,13 @@ async function sendDelivery(delivery: any) {
 
   // HTTP call outside any transaction
   try {
-    await assertPublicUrl(url); // re-check: DNS rebinding can change resolution after registration
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: {
-        'content-type': 'application/json',
-        'webhook-id': delivery.id,
-        'webhook-timestamp': String(timestamp),
-        'webhook-signature': signature,
-      },
-      body: rawBody,
-      redirect: 'manual', // a redirect would skip assertPublicUrl; a 3xx counts as a failed attempt
-      signal: AbortSignal.timeout(10_000),
-    });
-    statusCode = res.status;
+    await assertPublicUrl(url); // scheme, credentials, literal addresses; safePost checks the resolved one
+    statusCode = await safePost(url, {
+      'content-type': 'application/json',
+      'webhook-id': delivery.id,
+      'webhook-timestamp': String(timestamp),
+      'webhook-signature': signature,
+    }, rawBody, 10_000);
   } catch (err: any) {
     error = err.message;
   }

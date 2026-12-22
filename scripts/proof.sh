@@ -500,6 +500,33 @@ echo "stop=${S1} exit=${EXIT} posts=${P1} deploy_exit=${DEPLOY} deploy=${S2} pos
 [[ "$S1" == "delivered:1" && "$EXIT" == "0" && "$P1" == "1" && $DEPLOY -eq 0 && "$S2" == "delivered:1" && "$P2" == "1" ]] \
   && pass "graceful deploy" || fail "graceful deploy"
 
+echo "=== Check 18: accounts ==="
+if [[ -z "$API_KEY" ]]; then
+  echo "SKIP accounts (API_KEY unset, auth is off)"
+else
+  MAIL="proof-${RUN}@example.com"
+  U=$(api POST /users "{\"email\":\"$MAIL\"}")
+  UID18=$(echo "$U" | field id); PW=$(echo "$U" | field password)
+  signin() { curl -s -w '\n%{http_code}' -XPOST "$API/auth/login" -H 'content-type: application/json' -d "{\"email\":\"$MAIL\",\"password\":\"$1\"}"; }
+  S=$(signin "$PW" | field token)
+  BAD=$(signin "not-the-password" | tail -n1)
+  SEES18=$(as "$S" GET /endpoints | head -n1)
+  ADMIN18=$(as "$S" GET /users | tail -n1)
+  K18=$(as "$S" POST /keys '{"name":"from-session","tenant_id":"00000000-0000-0000-0000-000000000001"}')
+  KEY18=$(echo "$K18" | field key)
+  # the key belongs to the user's own project, whatever tenant_id they asked for
+  OWN18=$(q "select count(*) from api_keys k join users u on u.tenant_id=k.tenant_id where u.email='$MAIL' and k.name='from-session'")
+  MINT=$(as "$KEY18" POST /keys '{"name":"nope"}' | tail -n1)
+  as "$S" POST /auth/logout >/dev/null
+  GONE=$(as "$S" GET /endpoints | tail -n1)
+  api DELETE "/users/$UID18" >/dev/null
+  DEADKEY=$(as "$KEY18" GET /endpoints | tail -n1)
+
+  echo "signed_in=$([[ "$S" == hg_sess_* ]] && echo yes || echo no) bad_pw=${BAD} sees=${SEES18} admin_page=${ADMIN18} own_key=${OWN18} key_mints=${MINT} after_logout=${GONE} removed_user_key=${DEADKEY}"
+  [[ "$S" == hg_sess_* && "$BAD $ADMIN18 $MINT $GONE $DEADKEY" == "401 401 401 401 401" && "$SEES18" == "[]" && "$OWN18" == "1" ]] \
+    && pass "accounts" || fail "accounts"
+fi
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

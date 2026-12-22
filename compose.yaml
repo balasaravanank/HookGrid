@@ -15,7 +15,7 @@ services:
 
   migrate:
     build: .
-    command: sh -c "for f in /app/migrations/*.sql; do psql $$DATABASE_URL -f $$f; done"
+    command: sh -c "for f in /app/migrations/*.sql; do psql -v ON_ERROR_STOP=1 $$DATABASE_URL -f $$f || exit 1; done"
     environment:
       DATABASE_URL: postgres://hookgrid:hookgrid@db:5432/hookgrid
     depends_on:

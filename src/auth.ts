@@ -2,15 +2,22 @@ import { createHash, randomBytes, timingSafeEqual } from 'crypto';
 import type { FastifyRequest, FastifyReply } from 'fastify';
 import { pool } from './db.js';
 
-// API_KEY is the admin key; unset means auth is off (local development)
+// API_KEY is the operator key; unset means auth is off (local development)
 const API_KEY = process.env.API_KEY ?? '';
 const DEMO_KEY = process.env.DEMO_KEY ?? '';
-const PREFIX = 'hg_live_';
-// the admin key, the demo key and auth-off all act as this tenant
+const KEY_PREFIX = 'hg_live_';
+export const SESSION_PREFIX = 'hg_sess_';
+// the operator key, the demo key and auth-off all act as this tenant
 export const DEFAULT_TENANT = '00000000-0000-0000-0000-000000000001';
 
+export interface SessionUser { id: string; email: string; is_admin: boolean; tenant_id: string }
+
 declare module 'fastify' {
-  interface FastifyRequest { tenantId: string }
+  interface FastifyRequest {
+    tenantId: string;
+    user?: SessionUser; // set when signed in with a session
+    isOperator?: boolean; // the API_KEY itself, not a signed-in user
+  }
 }
 
 if (API_KEY && API_KEY.length < 24) {
@@ -19,9 +26,9 @@ if (API_KEY && API_KEY.length < 24) {
 }
 
 export const hashKey = (key: string) => createHash('sha256').update(key).digest('hex');
-export const newKey = () => PREFIX + randomBytes(32).toString('base64url');
+export const newKey = () => KEY_PREFIX + randomBytes(32).toString('base64url');
 
-function bearer(req: FastifyRequest): string {
+export function bearer(req: FastifyRequest): string {
   const h = req.headers['authorization'] ?? '';
   return h.startsWith('Bearer ') ? h.slice(7) : '';
 }
@@ -33,7 +40,7 @@ function eq(a: string, b: string): boolean {
 
 // the tenant of an unrevoked issued key, or null
 async function keyTenant(token: string): Promise<string | null> {
-  if (!token.startsWith(PREFIX)) return null;
+  if (!token.startsWith(KEY_PREFIX)) return null;
   const { rows } = await pool.query(
     `select id, tenant_id from api_keys where key_hash = $1 and revoked_at is null`, [hashKey(token)]
   );
@@ -46,21 +53,64 @@ async function keyTenant(token: string): Promise<string | null> {
   return rows[0].tenant_id;
 }
 
+async function sessionUser(token: string): Promise<SessionUser | undefined> {
+  if (!token.startsWith(SESSION_PREFIX)) return undefined;
+  const { rows } = await pool.query(
+    `select u.id, u.email, u.is_admin, u.tenant_id from sessions s join users u on u.id = s.user_id
+     where s.token_hash = $1 and s.expires_at > now()`, [hashKey(token)]
+  );
+  return rows[0];
+}
+
+const deny = (reply: FastifyReply) => reply.code(401).send({ error: 'unauthorized' });
+
 async function authenticate(req: FastifyRequest, reply: FastifyReply, allowDemo: boolean) {
   const t = bearer(req);
-  const tenant = !API_KEY || eq(t, API_KEY) || (allowDemo && eq(t, DEMO_KEY))
-    ? DEFAULT_TENANT
-    : await keyTenant(t);
-  if (!tenant) return reply.code(401).send({ error: 'unauthorized' });
+  let tenant: string | null | undefined;
+  if (t.startsWith(SESSION_PREFIX)) {
+    req.user = await sessionUser(t);
+    tenant = req.user?.tenant_id;
+  } else {
+    tenant = !API_KEY || eq(t, API_KEY) || (allowDemo && eq(t, DEMO_KEY))
+      ? DEFAULT_TENANT
+      : await keyTenant(t);
+  }
+  if (!tenant) return deny(reply);
   req.tenantId = tenant;
 }
 
-// tenants and keys: the env admin key only
+// tenants and users: the operator key or a signed-in admin
 export async function requireAdmin(req: FastifyRequest, reply: FastifyReply) {
-  if (API_KEY && !eq(bearer(req), API_KEY)) return reply.code(401).send({ error: 'unauthorized' });
+  const t = bearer(req);
+  if (t.startsWith(SESSION_PREFIX)) {
+    req.user = await sessionUser(t);
+    if (!req.user?.is_admin) return deny(reply);
+    req.tenantId = req.user.tenant_id;
+  } else if (API_KEY && !eq(t, API_KEY)) {
+    return deny(reply);
+  } else {
+    req.isOperator = true;
+    req.tenantId = DEFAULT_TENANT;
+  }
 }
 
-// endpoints, deliveries, dead letters: admin key or an issued key
+// API keys: the operator manages all of them, a signed-in user their own tenant's.
+// An issued key can never mint or revoke keys.
+export async function requireKeyManager(req: FastifyRequest, reply: FastifyReply) {
+  const t = bearer(req);
+  if (t.startsWith(SESSION_PREFIX)) {
+    req.user = await sessionUser(t);
+    if (!req.user) return deny(reply);
+    req.tenantId = req.user.tenant_id;
+  } else if (API_KEY && !eq(t, API_KEY)) {
+    return deny(reply);
+  } else {
+    req.isOperator = true;
+    req.tenantId = DEFAULT_TENANT;
+  }
+}
+
+// endpoints, deliveries, dead letters: operator key, session or issued key
 export async function requireOperator(req: FastifyRequest, reply: FastifyReply) {
   return authenticate(req, reply, false);
 }
