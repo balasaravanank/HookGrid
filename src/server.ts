@@ -54,7 +54,7 @@ app.get('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) =>
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
   const { rows } = await pool.query(
-    `select id, url, active, created_at from endpoints where id = $1 and tenant_id = $2`, [id, req.tenantId]
+    `select id, url, active, rate_limit_per_sec, created_at from endpoints where id = $1 and tenant_id = $2`, [id, req.tenantId]
   );
   if (!rows.length) return reply.code(404).send({ error: 'not_found' });
   const stats = await pool.query(
@@ -70,12 +70,13 @@ app.get('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) =>
 app.patch('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) => {
   const { id } = req.params as { id: string };
   if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
-  const { url, secret, active } = (req.body ?? {}) as any;
-  if (url === undefined && secret === undefined && active === undefined)
+  const { url, secret, active, rate_limit_per_sec: rate } = (req.body ?? {}) as any;
+  if (url === undefined && secret === undefined && active === undefined && rate === undefined)
     return reply.code(400).send({ error: 'nothing_to_update' });
   if ((url !== undefined && (typeof url !== 'string' || !url))
       || (secret !== undefined && (typeof secret !== 'string' || !secret))
-      || (active !== undefined && typeof active !== 'boolean'))
+      || (active !== undefined && typeof active !== 'boolean')
+      || (rate !== undefined && !(Number.isInteger(rate) && rate >= 0 && rate <= 1000)))
     return reply.code(400).send({ error: 'invalid_field' });
   if (url !== undefined) {
     try { await assertPublicUrl(url); } catch { return reply.code(400).send({ error: 'endpoint_url_not_allowed' }); }
@@ -88,9 +89,10 @@ app.patch('/endpoints/:id', { preHandler: requireOperator }, async (req, reply) 
   }
   const { rows } = await pool.query(
     `update endpoints set url = coalesce($2, url), secret = coalesce($3, secret),
-       active = coalesce($4, active)
-     where id = $1 and tenant_id = $5 returning id, url, active, created_at`,
-    [id, url ?? null, secret ?? null, active ?? null, req.tenantId]
+       active = coalesce($4, active), rate_limit_per_sec = coalesce($6, rate_limit_per_sec)
+     where id = $1 and tenant_id = $5
+     returning id, url, active, rate_limit_per_sec, created_at`,
+    [id, url ?? null, secret ?? null, active ?? null, req.tenantId, rate ?? null]
   );
   if (!rows.length) return reply.code(404).send({ error: 'not_found' });
   if (secret !== undefined) {

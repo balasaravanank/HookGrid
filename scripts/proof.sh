@@ -389,6 +389,38 @@ else
     && pass "secret rotation" || fail "secret rotation"
 fi
 
+echo "=== Check 12: endpoint rate limit ==="
+if [[ -z "$API_KEY" ]]; then
+  echo "SKIP endpoint rate limit (API_KEY unset, auth is off)"
+else
+  # own tenant, so only this endpoint receives the events
+  TID=$(api POST /tenants "{\"name\":\"proof-rate-${RUN}\"}" | field id)
+  K=$(api POST /keys "{\"name\":\"proof-rate-${RUN}\",\"tenant_id\":\"$TID\"}")
+  KL=$(echo "$K" | field key); KLID=$(echo "$K" | field id)
+  EPL=$(as "$KL" POST /endpoints "{\"url\":\"http://receiver:9090/sink\",\"secret\":\"$ENDPOINT_SECRET\"}" | field id)
+  as "$KL" PATCH "/endpoints/$EPL" '{"rate_limit_per_sec":2}' >/dev/null
+
+  for i in $(seq 1 20); do
+    as "$KL" POST /events '{"type":"proof_rate","data":{}}' "proof-rate-$i-${RUN}" >/dev/null
+  done
+  for i in $(seq 1 30); do
+    DONE12=$(q "select count(*) from deliveries where endpoint_id='$EPL' and status='delivered'")
+    [[ "$DONE12" == "20" ]] && break
+    sleep 2
+  done
+
+  IDS=$(q "select string_agg(id::text, '|') from deliveries where endpoint_id='$EPL'")
+  PEAK=$(docker compose $COMPOSE_ARGS logs --timestamps receiver | grep -E "webhook-id=($IDS)" \
+    | grep -oE '[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}' | sort | uniq -c | sort -rn | awk 'NR==1{print $1}')
+  MAXATT=$(q "select max(attempts) from deliveries where endpoint_id='$EPL'")
+
+  as "$KL" PATCH "/endpoints/$EPL" '{"active":false}' >/dev/null
+  api DELETE "/keys/$KLID" >/dev/null
+
+  echo "delivered=${DONE12} peak_per_sec=${PEAK} max_attempts=${MAXATT}"
+  [[ "$DONE12" == "20" && ${PEAK:-99} -le 3 && "$MAXATT" == "1" ]] && pass "rate limit" || fail "rate limit"
+fi
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

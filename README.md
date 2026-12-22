@@ -72,7 +72,7 @@ You should see `verified=true`. That only appears when the receiver's `RECEIVER_
 | POST | `/endpoints` | Register a webhook URL and signing secret |
 | GET | `/endpoints` | List endpoints — secret is never returned |
 | GET | `/endpoints/:id` | One endpoint with delivery counts by status and last delivery time |
-| PATCH | `/endpoints/:id` | Change `url`, `secret` or `active`; `active:false` pauses new deliveries |
+| PATCH | `/endpoints/:id` | Change `url`, `secret`, `active` or `rate_limit_per_sec`; `active:false` pauses new deliveries |
 | POST | `/endpoints/:id/rotate-secret` | New signing secret, shown once; the old one stays valid for 24 hours |
 | DELETE | `/endpoints/:id` | Delete an endpoint that never had a delivery, otherwise 409 |
 | POST | `/events` | Ingest an event and schedule deliveries |
@@ -114,6 +114,10 @@ Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-lev
 
 `PATCH` with `secret` replaces it immediately, with no overlap.
 
+## Endpoint rate limit
+
+`PATCH /endpoints/:id` with `{"rate_limit_per_sec":2}` spaces deliveries to that endpoint; `0` (default) is unlimited. A delivery that has to wait goes back to `pending` and **does not count as an attempt**. The limiter lives in the worker process, so running two workers would double the rate. A `429` from the receiver is retried like any temporary failure.
+
 ## Schema
 
 | Table | Purpose |
@@ -138,7 +142,7 @@ Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-lev
 bash scripts/proof.sh
 ```
 
-Runs eleven checks automatically:
+Runs twelve checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -151,6 +155,7 @@ Runs eleven checks automatically:
 9. **API keys** — an issued key works, a revoked one gets 401, others keep working, no plaintext is listed or stored (needs `API_KEY`)
 10. **Tenant isolation** — one tenant's event never reaches another's endpoint, and another tenant's key sees and changes nothing (needs `API_KEY`)
 11. **Secret rotation** — the new secret verifies, the old one verifies only until it expires (needs `API_KEY`)
+12. **Rate limit** — 20 events to an endpoint limited to 2 per second: never more than 3 in a second, all delivered on their first attempt (needs `API_KEY`)
 
 ## Load test
 

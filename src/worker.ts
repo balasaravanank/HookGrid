@@ -11,6 +11,16 @@ function sign(deliveryId: string, timestamp: number, rawBody: string, secret: st
 const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
+// per-endpoint token bucket holding one token, so there are no bursts
+// shortcut: in-process, so N workers allow N times the rate; move to Postgres if a second worker is added
+const nextSlot = new Map<string, number>();
+function takeToken(endpointId: string, perSec: number): boolean {
+  const now = Date.now();
+  if (now < (nextSlot.get(endpointId) ?? 0)) return false;
+  nextSlot.set(endpointId, now + 1000 / perSec);
+  return true;
+}
+
 async function claim() {
   // short transaction: lock rows, update status, commit, release
   const client = await pool.connect();
@@ -49,7 +59,7 @@ async function claim() {
 async function sendDelivery(delivery: any) {
   // fetch event + endpoint data (including secret for signing)
   const { rows } = await pool.query(
-    `select e.type, e.payload, ep.url, ep.secret,
+    `select e.type, e.payload, ep.url, ep.secret, ep.rate_limit_per_sec as rate,
             array(select s.secret from endpoint_secrets s
                   where s.endpoint_id = ep.id and (s.retired_at is null or s.retired_at > now())
                   order by s.id) as secrets
@@ -67,7 +77,17 @@ async function sendDelivery(delivery: any) {
     return;
   }
 
-  const { type, payload, url, secret, secrets } = rows[0];
+  const { type, payload, url, secret, secrets, rate } = rows[0];
+  if (rate > 0 && !takeToken(delivery.endpoint_id, rate)) {
+    // nothing was sent, so give back the attempt that claim() counted
+    await pool.query(
+      `update deliveries set status='pending', locked_until=null, attempts=attempts-1,
+       next_attempt_at=now() + make_interval(secs => $2), updated_at=now()
+       where id=$1 and status='in_flight'`,
+      [delivery.id, 1 / rate]
+    );
+    return;
+  }
   // serialize once — sign this exact string, send this exact string
   const rawBody = JSON.stringify({ event_id: delivery.event_id, type, data: payload });
   const timestamp = Math.floor(Date.now() / 1000);
