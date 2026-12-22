@@ -527,6 +527,21 @@ else
     && pass "accounts" || fail "accounts"
 fi
 
+echo "=== Check 19: web app ==="
+ADDR=$(docker compose ${COMPOSE_ARGS:-} port web 3000 2>/dev/null | head -n1)
+if [[ -z "$ADDR" ]]; then
+  echo "SKIP web app (no web container)"
+else
+  WEB="http://${ADDR/0.0.0.0/127.0.0.1}"
+  for i in $(seq 1 60); do curl -sf -o /dev/null "$WEB/login" && break; sleep 1; done
+  LOGIN=$(curl -s -o /dev/null -w '%{http_code}' "$WEB/login")
+  # a signed-out visitor, and one with a made-up session, are both sent to the sign-in page
+  ANON=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' "$WEB/keys")
+  FAKE=$(curl -s -o /dev/null -w '%{http_code}' -H 'cookie: hg_session=hg_sess_made-up' "$WEB/keys")
+  echo "login=${LOGIN} signed_out=${ANON} fake_session=${FAKE}"
+  [[ "$LOGIN" == "200" && "$ANON" == 307*/login && "$FAKE" == "307" ]] && pass "web app" || fail "web app"
+fi
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

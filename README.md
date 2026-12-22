@@ -173,6 +173,12 @@ curl -X POST http://127.0.0.1:8790/users -H "authorization: Bearer $API_KEY" \
 
 The response holds a temporary password, shown once. Each non-admin user gets a project of their own. A signed-in user manages only their project's keys, endpoints and deliveries. Passwords are stored as scrypt hashes and sessions as SHA-256 hashes, expiring after 7 days.
 
+## Web app
+
+`web/` is a Next.js app: deliveries with their attempts, endpoints, API keys, a connect guide, and invitations. It talks to the API from the server side only, so the session token stays in an httpOnly cookie.
+
+Locally it is at http://localhost:3000. In production it listens on `127.0.0.1:8791`; give it its own public hostname in the tunnel. Set `PUBLIC_API_URL` in `.env` if the API is not at `https://hookgrid.baladev.me`.
+
 ## Schema
 
 | Table | Purpose |
@@ -197,7 +203,7 @@ The response holds a temporary password, shown once. Each non-admin user gets a 
 bash scripts/proof.sh
 ```
 
-Runs eighteen checks automatically:
+Runs nineteen checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -217,6 +223,7 @@ Runs eighteen checks automatically:
 16. **Backup** — takes a dump, restores it into a scratch database, and the counts match
 17. **Graceful deploy** — a slow delivery survives a worker stop and a deploy, sent exactly once
 18. **Accounts** — sign-in works, a user sees only their own project, and signing out or being removed ends access (needs `API_KEY`)
+19. **Web app** — the sign-in page loads and protected pages redirect to it
 
 ## Unit tests
 

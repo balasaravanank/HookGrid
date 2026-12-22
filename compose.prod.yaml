@@ -7,6 +7,12 @@ services:
       DEMO_KEY: ${DEMO_KEY}
       INTERNAL_ENDPOINT: http://receiver:9090/sink
 
+  web:
+    ports: !override
+      - "127.0.0.1:8791:3000"
+    environment:
+      PUBLIC_API_URL: ${PUBLIC_API_URL:-https://hookgrid.baladev.me}
+
   receiver:
     ports: !reset []
     environment:
