@@ -86,6 +86,7 @@ async function sendDelivery(delivery: any) {
         'webhook-signature': signature,
       },
       body: rawBody,
+      redirect: 'manual', // a redirect would skip assertPublicUrl; a 3xx counts as a failed attempt
       signal: AbortSignal.timeout(10_000),
     });
     statusCode = res.status;
