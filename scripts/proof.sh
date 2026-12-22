@@ -14,7 +14,7 @@ API_KEY=${API_KEY:-}
 ENDPOINT_SECRET=${ENDPOINT_SECRET:-whsec_local}
 COMPOSE_ARGS=${COMPOSE_ARGS:-}
 
-echo "API=$API  RECEIVER=${RECEIVER-(internal)}"
+echo "API=$API  RECEIVER=${RECEIVER:-(internal)}"
 RUN=$(date +%s)
 FAILS=0
 
