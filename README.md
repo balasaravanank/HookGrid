@@ -6,6 +6,15 @@ Webhook delivery service. POST an event → fan out to all registered endpoints 
 
 `scripts/proof.sh` runs on every push and pull request via `.github/workflows/proof.yml`.
 
+## Live demo
+
+Running at [hookgrid.baladev.me](https://hookgrid.baladev.me/health), behind a Cloudflare tunnel. Write routes need an API key.
+
+```bash
+curl https://hookgrid.baladev.me/health
+# {"ok":true,"db":true}
+```
+
 ## Stack
 
 - **Fastify** — HTTP API and test receiver
