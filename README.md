@@ -78,6 +78,8 @@ You should see `verified=true`. That only appears when the receiver's `RECEIVER_
 | GET | `/deliveries` | Delivery log, newest first; filters `status`, `endpoint_id`, `event_id`, `since`, `limit`; pass `next_cursor` back as `cursor` |
 | GET | `/deliveries/:id/attempts` | Every HTTP attempt for one delivery |
 | GET | `/dead-letters` | Deliveries that exhausted all retry attempts |
+| POST | `/deliveries/:id/replay` | Requeue a dead delivery with the same `webhook-id` |
+| POST | `/dead-letters/replay` | Requeue dead deliveries in bulk; optional `endpoint_id`, `since` |
 | GET | `/metrics` | Prometheus text: delivery counts by status, total events |
 
 ### POST /events
@@ -114,7 +116,7 @@ Response 202: `{"event_id":"<uuid>","deliveries":<n>}`
 bash scripts/proof.sh
 ```
 
-Runs seven checks automatically:
+Runs eight checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -123,6 +125,7 @@ Runs seven checks automatically:
 5. **Reclamation** — forces a delivery to `in_flight` with an expired lease; asserts another worker picks it back up and delivers it
 6. **Lifecycle** — a paused endpoint gets no delivery, a resumed one does; deleting it returns 409, deleting an unused one succeeds
 7. **Delivery log** — pages through `GET /deliveries` two rows at a time; asserts no duplicates and no gaps
+8. **Replay** — replays a dead delivery, singly and in bulk; asserts the receiver gets the same `webhook-id` again
 
 ## Load test
 

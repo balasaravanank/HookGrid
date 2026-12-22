@@ -234,6 +234,39 @@ echo "expected=${TOTAL7} pages=${page} duplicates=${DUPES} missing=${MISSING}"
 [[ $TOTAL7 -ge 10 && $DUPES -eq 0 && $MISSING -eq 0 && "$HISTORY" == *'"attempt_no":1'* ]] \
   && pass "delivery log" || fail "delivery log"
 
+echo "=== Check 8: replay ==="
+# wait_delivered ID -> succeeds once that delivery is delivered
+wait_delivered() {
+  for i in $(seq 1 18); do
+    [[ $(q "select status from deliveries where id='$1'") == "delivered" ]] && return 0
+    sleep 5
+  done
+  return 1
+}
+force_dead() { q "update deliveries set status='dead', updated_at=now() where id='$1'" >/dev/null; }
+
+post_event "proof-replay-${RUN}"
+RID=$(q "select d.id from deliveries d join events e on e.id=d.event_id where e.idempotency_key='proof-replay-${RUN}' limit 1")
+if [[ -z "$RID" ]] || ! wait_delivered "$RID"; then
+  fail "replay (first delivery never arrived)"
+else
+  NOT_DEAD=$(api POST "/deliveries/$RID/replay" | tail -n1)
+  force_dead "$RID"
+  ONE_REPLAY=$(api POST "/deliveries/$RID/replay" | tail -n1)
+  wait_delivered "$RID"
+
+  T8=$(q 'select to_char(now() at time zone $$utc$$, $$YYYY-MM-DD"T"HH24:MI:SS.US"Z"$$)')
+  force_dead "$RID"
+  BULK=$(api POST /dead-letters/replay "{\"since\":\"$T8\"}" | sed '$d')
+  wait_delivered "$RID"
+
+  SENT=$(docker compose $COMPOSE_ARGS logs receiver | grep -c "webhook-id=$RID verified=true" || true)
+  COUNT=$(q "select replay_count from deliveries where id='$RID'")
+  echo "not_dead=${NOT_DEAD} replay=${ONE_REPLAY} bulk=${BULK} replay_count=${COUNT} received=${SENT}"
+  [[ "$NOT_DEAD" == "409" && "$ONE_REPLAY" == "202" && "$BULK" == *'"replayed":1'* && "$COUNT" == "2" && $SENT -ge 3 ]] \
+    && pass "replay" || fail "replay"
+fi
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

@@ -229,15 +229,60 @@ app.get('/deliveries/:id/attempts', { preHandler: requireAdmin }, async (req, re
   if (!found.rowCount) return reply.code(404).send({ error: 'not_found' });
   const { rows } = await pool.query(
     `select attempt_no, status_code, error, duration_ms, created_at
-     from delivery_attempts where delivery_id = $1 order by attempt_no`, [id]
+     from delivery_attempts where delivery_id = $1 order by id`, [id] // attempt_no restarts after a replay
   );
   return rows;
+});
+
+// same row, so the receiver sees the same webhook-id and can dedupe
+const REPLAY = `update deliveries set status = 'pending', next_attempt_at = now(), attempts = 0,
+  last_error = null, locked_until = null, replay_count = replay_count + 1, updated_at = now()`;
+
+app.post('/deliveries/:id/replay', { preHandler: requireAdmin }, async (req, reply) => {
+  const { id } = req.params as { id: string };
+  if (!UUID.test(id)) return reply.code(404).send({ error: 'not_found' });
+  const { rows } = await pool.query(
+    `${REPLAY} where id = $1 and status = 'dead' returning id, status, replay_count`, [id]
+  );
+  if (rows.length) return reply.code(202).send(rows[0]);
+  const found = await pool.query(`select status from deliveries where id = $1`, [id]);
+  if (!found.rowCount) return reply.code(404).send({ error: 'not_found' });
+  return reply.code(409).send({ error: 'not_dead', status: found.rows[0].status });
+});
+
+app.post('/dead-letters/replay', { preHandler: requireAdmin }, async (req, reply) => {
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  // a misspelled filter must not turn into "replay everything"
+  if (typeof body !== 'object' || Array.isArray(body)
+      || Object.keys(body).some(k => k !== 'endpoint_id' && k !== 'since'))
+    return reply.code(400).send({ error: 'invalid_body' });
+  const { endpoint_id, since } = body;
+
+  const where = [`status = 'dead'`];
+  const args: unknown[] = [];
+  if (endpoint_id !== undefined) {
+    if (typeof endpoint_id !== 'string' || !UUID.test(endpoint_id))
+      return reply.code(400).send({ error: 'invalid_body' });
+    where.push(`endpoint_id = $${args.push(endpoint_id)}`);
+  }
+  if (since !== undefined) {
+    if (typeof since !== 'string' || Number.isNaN(Date.parse(since)))
+      return reply.code(400).send({ error: 'invalid_body' });
+    where.push(`updated_at >= $${args.push(new Date(since).toISOString())}`);
+  }
+  if (!args.length) {
+    const { rows } = await pool.query(`select count(*)::int as n from deliveries where status = 'dead'`);
+    if (rows[0].n > 500)
+      return reply.code(409).send({ error: 'too_many_to_replay_unfiltered', dead: rows[0].n });
+  }
+  const { rowCount } = await pool.query(`${REPLAY} where ${where.join(' and ')}`, args);
+  return reply.code(202).send({ replayed: rowCount });
 });
 
 app.get('/dead-letters', { preHandler: requireAdmin }, async () => {
   const { rows } = await pool.query(`
     select d.id as delivery_id, d.event_id, e.type as event_type,
-           ep.url as endpoint_url, d.attempts, d.last_error, d.updated_at
+           ep.url as endpoint_url, d.attempts, d.replay_count, d.last_error, d.updated_at
     from deliveries d
     join events e on e.id = d.event_id
     join endpoints ep on ep.id = d.endpoint_id
