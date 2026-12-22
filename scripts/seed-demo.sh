@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-API=${API:-http://127.0.0.1:8787}
+API=${API:-http://127.0.0.1:8790}
 INTERNAL_ENDPOINT=${INTERNAL_ENDPOINT:-http://receiver:9090/sink}
 : "${RECEIVER_SECRET:?RECEIVER_SECRET not set}"
 : "${API_KEY:?API_KEY not set}"
