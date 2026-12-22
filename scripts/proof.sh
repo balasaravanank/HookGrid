@@ -438,6 +438,21 @@ AGE=$(metric hookgrid_oldest_pending_seconds)
 echo "events_before=${EV_BEFORE} events_after=${EV_AFTER} oldest_pending_seconds=${AGE}"
 [[ $((EV_AFTER - EV_BEFORE)) -ge 3 && "$AGE" =~ ^[0-9]+(\.[0-9]+)?$ ]] && pass "metrics" || fail "metrics"
 
+echo "=== Check 15: dead-worker alert ==="
+ALERTS=$(mktemp)
+docker compose $COMPOSE_ARGS stop worker >/dev/null 2>&1
+post_event "proof-alert-${RUN}"
+sleep 3
+NOTIFY=0 ALERT_LOG="$ALERTS" API="$API" ALERT_AGE_SECONDS=1 bash scripts/watch.sh
+WATCH=$?
+LINES=$(wc -l <"$ALERTS" | tr -d ' ')
+docker compose $COMPOSE_ARGS start worker >/dev/null 2>&1
+DRAINED=$(q "select d.id from deliveries d join events e on e.id=d.event_id where e.idempotency_key='proof-alert-${RUN}' limit 1")
+wait_delivered "$DRAINED" && DRAIN=yes || DRAIN=no
+rm -f "$ALERTS"
+echo "watch_exit=${WATCH} alert_lines=${LINES} drained=${DRAIN}"
+[[ $WATCH -ne 0 && $LINES -ge 1 && $DRAIN == yes ]] && pass "alert" || fail "alert"
+
 echo ""
 echo "================================"
 [[ $FAILS -eq 0 ]] && echo "ALL PASS" || echo "${FAILS} FAILED"

@@ -122,6 +122,18 @@ Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-lev
 
 `GET /metrics` is computed from Postgres at scrape time. The number to watch is `hookgrid_oldest_pending_seconds`: it stays near zero while the worker keeps up and climbs steadily if the worker dies, even though `/health` still answers 200. The counters can go down when a dead delivery is replayed or old rows are deleted.
 
+## Monitoring
+
+Three things matter: **the API answers**, **the queue drains**, and **the disk has room**.
+
+`scripts/watch.sh` covers the first two: it alerts when `/metrics` does not answer, or when the oldest pending delivery is more than `ALERT_AGE_SECONDS` (300) overdue. Put `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env`, then add to `crontab -e`:
+
+```
+*/2 * * * * /usr/bin/env bash $HOME/hookgrid/scripts/watch.sh >/dev/null
+```
+
+A script on the box cannot report that the box is down, so also point a free external uptime service at `https://hookgrid.baladev.me/health` (5 minute interval). Check disk space with `df -h /var`.
+
 ## Schema
 
 | Table | Purpose |
@@ -146,7 +158,7 @@ Isolation is enforced with `WHERE tenant_id` in each query, not Postgres row-lev
 bash scripts/proof.sh
 ```
 
-Runs fourteen checks automatically:
+Runs fifteen checks automatically:
 
 1. **Outage** — posts 5 events while the receiver is stopped; asserts none are delivered
 2. **Recovery** — restarts the receiver; polls until all 5 are delivered
@@ -162,6 +174,7 @@ Runs fourteen checks automatically:
 12. **Rate limit** — 20 events to an endpoint limited to 2 per second: never more than 3 in a second, all delivered on their first attempt (needs `API_KEY`)
 13. **Unit tests** — runs `npm test`
 14. **Metrics** — the event counter rises and the queue age is a number
+15. **Alert** — with the worker stopped, `watch.sh` alerts; restarting it drains the queue
 
 ## Unit tests
 
